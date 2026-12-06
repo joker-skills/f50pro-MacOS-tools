@@ -22,7 +22,7 @@ def setUpModule():
     root = Path(os.environ.get("F50_PROXY_CONFIG_ROOT", str(
         Path(os.environ.get("JOKER_REPOS", str(Path.home() / "repos"))) / "proxy-config")))
     helper = root / "render/f50.py"
-    expected = "b199130130ac5a7ae27ec3a13d1b6ef2ddd9185546f39ba0fea9386477f852f9"
+    expected = "992dd72ad885381863322395b217bb57a005139864ed01c18a8d227d734a88a1"
     if not helper.is_file() or hashlib.sha256(helper.read_bytes()).hexdigest() != expected:
         raise RuntimeError("Tests require the pinned render/f50.py from proxy-config; "
                            "set F50_PROXY_CONFIG_ROOT to that checkout (SHA256 " + expected + ")")
@@ -106,10 +106,18 @@ class ExplicitConfigTest(unittest.TestCase):
                     path = Path(d) / "private"
                     path.write_text(encode(source))
                     cfg = host.configuration(path, transparent)
-                    for key in ("proxy-groups", "proxy-providers", "hosts", "sniffer",
+                    for key in ("proxy-groups", "proxy-providers", "hosts",
                                 "geodata-mode", "geo-auto-update"):
                         self.assertEqual(cfg[key], source[key])
                     if transparent:
+                        self.assertEqual(cfg["sniffer"], {
+                            "enable": True, "parse-pure-ip": True, "skip-domain": [],
+                            "sniff": {
+                                "TLS": {"ports": [443, 5223], "override-destination": False},
+                                "HTTP": {"ports": [80, "8080-8880"], "override-destination": False},
+                                "QUIC": {"ports": [443, 8443], "override-destination": False},
+                            },
+                        })
                         self.assertEqual(cfg["rule-providers"], {
                             **source["rule-providers"],
                             "f50-proxy-transports": {"type": "inline", "behavior": "classical",
@@ -118,6 +126,7 @@ class ExplicitConfigTest(unittest.TestCase):
                         self.assertEqual(cfg["rules"], ["DST-PORT,53,f50-dns",
                             "RULE-SET,f50-proxy-transports,DIRECT"] + source["rules"])
                     else:
+                        self.assertEqual(cfg["sniffer"], source["sniffer"])
                         self.assertEqual(cfg["rule-providers"], source["rule-providers"])
                         self.assertEqual(cfg["rules"], source["rules"])
                     self.assertEqual(cfg["proxies"][:-1] if transparent else cfg["proxies"], source["proxies"])
@@ -125,7 +134,7 @@ class ExplicitConfigTest(unittest.TestCase):
                                 "nameserver-policy", "proxy-server-nameserver-policy", "respect-rules"):
                         self.assertEqual(cfg["dns"][key], source["dns"][key])
                     if transparent:
-                        self.assertEqual(cfg["dns"]["enhanced-mode"], "redir-host")
+                        self.assertEqual(cfg["dns"]["enhanced-mode"], "normal")
                     self.assertEqual(cfg["dns"]["listen"], "127.0.0.1:0")
         # The same provider can supply every proxy without inline nodes.
         source.pop("proxies")
