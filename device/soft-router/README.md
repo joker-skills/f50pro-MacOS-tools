@@ -133,6 +133,8 @@ symlink，不接受任意上传路径；忽略其它文件。允许名单与 And
 更新允许中心修改节点、provider、DNS policy、规则和组；设备入口字段变化会被拒绝。
 通过预检的变化配置原子替换后，用 Unix `PUT /configs?force=false` 重新读取固定 runtime 路径，
 要求 HTTP 204，并回读完整规则顺序及组集合；不只以 signal 或 socket 存在作为成功依据。
+预检支持 `AND,((NETWORK,UDP),(DST-PORT,<端口>)),<目标>` 这一种合取写法。
+回读时识别 `/rules` 对 `&&` 的 JSON 转义，仍按顺序逐条核对规则类型、内容和目标。
 未变化时不改 config/runtime 的内容、inode 或修改时间，也不 reload。
 
 下载、截断、模板或 Mihomo 预检失败保留当前配置；请求超时、非 204 或回读不符时，
