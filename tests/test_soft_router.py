@@ -793,6 +793,8 @@ c=json.loads((root/'loaded.json').read_text())
 if 'external-controller-unix' not in c: sys.exit(7)
 endpoint=a[-1].split('/')[-1]
 if endpoint=='rules':
+ if (root/'rules-response.json').exists():
+  print((root/'rules-response.json').read_text(),end='');sys.exit(0)
  rows=[]
  for r in c['rules']:
   p=r.split(',');t=p[0].replace('-','');payload=p[1] if len(p)>2 else ''
@@ -857,6 +859,14 @@ else: print('{}')
             "changed-ingress": json.dumps({**cfg, "mixed-port": 1080}, indent=2).encode(),
             "invalid-core-config": json.dumps({**cfg, "rules": ["MATCH,missing-target"]}, indent=2).encode(),
         }
+        for fault, rule in (
+            ("malformed-and", "AND,((NETWORK,UDP),(DST-PORT,54321),REJECT"),
+            ("extra-condition", "AND,((NETWORK,UDP),(DST-PORT,54321),(DST-PORT,54322)),REJECT"),
+            ("unsupported-protocol", "AND,((NETWORK,TCP),(DST-PORT,54321)),REJECT"),
+            ("missing-target", "AND,((NETWORK,UDP),(DST-PORT,54321)),"),
+        ):
+            failures[fault] = json.dumps({**cfg, "rules": [rule, *cfg["rules"]]},
+                                         ensure_ascii=False, indent=2).encode()
         for fault, content in failures.items():
             with self.subTest(fault=fault):
                 marker = self.root / "download-fails"
@@ -983,6 +993,41 @@ else: print('{}')
         self.assertNotEqual(self.run_service('update').returncode,0)
         self.assertTrue((self.root/'updates.pending').exists())
         self.assertEqual(self.status()['result'],'reload-unknown')
+
+    def test_udp_destination_port_conjunction_requires_exact_readback(self):
+        cfg = self.installed()
+        match_target = cfg["rules"][0].split(",", 1)[1]
+        cfg["rules"].insert(0, "AND,((NETWORK,UDP),(DST-PORT,54321)),REJECT")
+        self.next_config(cfg)
+        response = self.root / "rules-response.json"
+        conjunction = {"type": "AND", "payload": "((Network,udp) && (DstPort,54321))",
+                       "proxy": "REJECT"}
+        match = {"type": "Match", "payload": "", "proxy": match_target}
+
+        def readback(rows, *, escape_and=True):
+            body = json.dumps({"rules": rows}, ensure_ascii=False, separators=(",", ":"))
+            response.write_text(body.replace("&&", r"\u0026\u0026") if escape_and else body)
+
+        readback([conjunction, match])
+        result = self.run_service("update")
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        self.assertEqual(self.status()["result"], "changed")
+        self.assertFalse((self.root / "updates.pending").exists())
+        readback([conjunction, match], escape_and=False)
+        self.assertEqual(self.run_service("update").returncode, 0)
+        self.assertEqual(self.status()["result"], "unchanged")
+
+        for fault, rows in (
+            ("port", [{**conjunction, "payload": conjunction["payload"].replace("54321", "54322")}, match]),
+            ("protocol", [{**conjunction, "payload": conjunction["payload"].replace("udp", "tcp")}, match]),
+            ("target", [{**conjunction, "proxy": "DIRECT"}, match]),
+            ("order", [match, conjunction]),
+            ("count", [conjunction, conjunction, match]),
+        ):
+            with self.subTest(fault=fault):
+                readback(rows)
+                self.assertEqual(self.run_service("update").returncode, 20)
+                self.assertEqual(self.status()["result"], "verify-failed")
 
     def test_obsolete_group_readback_is_rejected(self):
         cfg=self.installed()

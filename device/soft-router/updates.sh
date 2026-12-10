@@ -45,7 +45,12 @@ expected_rules() {
         if ($0 !~ /^    "[^"\\]*"[,]?$/) exit 1
         line=$0; sub(/^    "/,"",line); sub(/"[,]?$/,"",line)
         n=split(line,a,","); type=toupper(a[1]); gsub(/-/,"",type)
-        if (type == "MATCH") {if (n != 2) exit 1; print "MATCH\t\t" a[2]}
+        if (type == "AND") {
+          if (line !~ /^AND,\(\(NETWORK,UDP\),\(DST-PORT,[0-9]+\)\),[^,[:cntrl:]]+$/) exit 1
+          port=a[5]; sub(/\)\)$/, "", port)
+          print "AND\t((Network,udp) && (DstPort," port "))\t" a[6]
+        }
+        else if (type == "MATCH") {if (n != 2) exit 1; print "MATCH\t\t" a[2]}
         else {
           if (n < 3 || n > 4 || (n == 4 && a[4] != "no-resolve")) exit 1
           if (type == "IPCIDR6") type="IPCIDR"
@@ -81,11 +86,17 @@ verify_loaded() {
        n=split($0,rows,/\},\{/)
        for (i=1;i<=n;i++) {
          row=rows[i]; gsub(/^[{]|[}]$/, "", row)
-         if (row !~ /"type":"[^"\\]*"/ || row !~ /"payload":"[^"\\]*"/ || row !~ /"proxy":"[^"\\]*"/) exit 1
+         if (row !~ /"type":"[^"\\]*"/ || row !~ /"proxy":"[^"\\]*"/) exit 1
          type=row; sub(/.*"type":"/,"",type); sub(/".*/,"",type)
-         payload=row; sub(/.*"payload":"/,"",payload); sub(/".*/,"",payload)
-         proxy=row; sub(/.*"proxy":"/,"",proxy); sub(/".*/,"",proxy)
          type=toupper(type); gsub(/-/,"",type)
+         payload=row
+         if (!sub(/.*"payload":"/, "", payload)) exit 1
+         # The core JSON-escapes the conjunction operator in this payload.
+         if (type == "AND" && payload ~ /^\(\(Network,udp\) \\u0026\\u0026 \(DstPort,[0-9]+\)\)"/)
+           sub(/\\u0026\\u0026/, "\\&\\&", payload)
+         if (payload !~ /^[^"\\]*"/) exit 1
+         sub(/".*/, "", payload)
+         proxy=row; sub(/.*"proxy":"/,"",proxy); sub(/".*/,"",proxy)
          print type "\t" payload "\t" proxy
        }}
     ' updates.rules.api > updates.rules.actual || return 1
