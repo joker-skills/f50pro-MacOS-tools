@@ -30,16 +30,22 @@ uplink() {
         }
         addresses && /^[0-9]+:/ {
             dev=$2; sub(/:.*/, "", dev); sub(/@.*/, "", dev)
-            if (dev != "") { links++; link[dev]=1 }
-            up=($0 ~ /<([^>]*,)?UP(,|>)/)
+            if (dev == "" || $2 !~ /:$/ || $3 !~ /^<([[:alnum:]_-]+(,[[:alnum:]_-]+)*)?>$/ ||
+                $4 != "mtu" || $5 !~ /^[0-9]+$/ || (dev in link)) {
+                unknown=1; dev=""; next
+            }
+            links++
+            link[dev]=($3 ~ /[<,]UP[,>]/)
+            next
         }
-        addresses && up && dev ~ /^sipa_eth[0-9]+$/ && $1 == "inet" && / scope global( |$)/ {
+        addresses && dev ~ /^sipa_eth[0-9]+$/ && link[dev] && $1 == "inet" && / scope global( |$)/ {
             if ($2 !~ /\// || !ipv4_prefix($2)) { unknown=1; next }
             if ($2 !~ /^0\.0\.0\.0\//) ipv4[dev]=1
         }
         END {
             for (dev in route) {
-                if (!link[dev]) unknown=1
+                # An UP header alone cannot distinguish no address from a short read.
+                if (!(dev in link) || (link[dev] && !ipv4[dev])) unknown=1
                 if (ipv4[dev]) { selected=dev; count++ }
             }
             if (!links || unknown || count > 1) exit 29

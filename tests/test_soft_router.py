@@ -385,12 +385,39 @@ exit 1
                 if fault == "query":
                     (self.root / "ip-fails").touch()
                 self.assertEqual(self.run_service("uplink").returncode,
-                                 29 if fault in ("ambiguous", "unparseable", "query") else 30)
+                                 29 if fault in ("no-ipv4", "ambiguous", "unparseable", "query") else 30)
                 result = self.run_service("start")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "active").exists())
                 self.assertFalse((self.root / "preflight").exists())
                 self.assertFalse((self.root / "runtime.tmp").exists())
+
+    def test_incomplete_address_header_prevents_cellular_redial(self):
+        self.link("sipa_eth0")
+        (self.root / "addresses").write_text(
+            "5: sipa_eth0:\n    inet 192.0.2.14/24 scope global sipa_eth0\n")
+        (self.root / "recovery.enabled").touch()
+        (self.root / "active").touch()
+        (self.root / "service.sh").write_text(self.script)
+        result = subprocess.run(["sh", "-eu", "-c", """
+. "$1"
+ROOT=$2
+uplink() { sh "$ROOT/service.sh" uplink; }
+recovery_setting() { case "$1" in mobile_data) echo 1;; airplane_mode_on) echo 0;; esac; }
+recovery_boot() { echo fixture; }
+recovery_now() { echo 1000; }
+recovery_registered_slot() { echo 0; }
+curl() { touch "$ROOT/probed"; return 45; }
+recovery_capture() { :; }
+recovery_redial() { touch "$ROOT/redial"; return 2; }
+sleep() { :; }
+recovery_tick
+""", "--", str(MODULE.with_name("recovery.sh")), str(self.root)], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "redial").exists())
+        self.assertFalse((self.root / "probed").exists())
+        self.assertIn("skipped=uplink-unknown", (self.root / "recovery/events.log").read_text())
+        self.assertEqual(self.run_service("uplink").returncode, 29)
 
     def test_render_preflights_runtime_preserves_template_policy_and_unicode(self):
         self.link("sipa_eth0")
