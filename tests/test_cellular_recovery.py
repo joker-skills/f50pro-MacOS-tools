@@ -43,7 +43,11 @@ at 1000
         return self.run_shell(self.clock + self.registered + """
 boot=fixture-one
 recovery_boot() { echo "$boot"; }
-recovery_allowed() { return 0; }
+recovery_allowed() {
+    [ -n "${rec_deadline:-}" ] && return 0
+    rec_reason=no-cellular-uplink
+    return 30
+}
 recovery_probe() { return 1; }
 recovery_capture() { echo "capture $(recovery_now)" >> "$ROOT/actions"; }
 recovery_redial() { echo "redial $(recovery_now)" >> "$ROOT/actions"; }
@@ -63,7 +67,7 @@ at 60; recovery_tick
 [ "$(count)" = 1 ]
 """)
         self.assertEqual((self.root / "actions").read_text().splitlines(),
-                         ["probe 60", "probe 75", "capture 75", "redial 75", "probe 75"])
+                         ["capture 75", "redial 75", "probe 75"])
 
     def test_first_failure_retries_once_and_two_failures_cool_down(self):
         self.decisions("""
@@ -103,6 +107,7 @@ at 8600; recovery_tick
 
     def test_boot_without_recent_attempt_uses_only_normal_grace(self):
         self.decisions("""
+recovery_allowed() { [ "$boot" = fixture-one ] || [ -n "${rec_deadline:-}" ] || return 30; }
 recovery_probe() { [ "$boot" = fixture-one ]; }
 recovery_tick
 boot=fixture-two
@@ -112,20 +117,17 @@ at 60; recovery_tick
 
     def test_reconfirmation_and_post_probe_can_stop_recovery(self):
         self.decisions("""
-recovery_probe() {
+recovery_allowed() {
+    [ -n "${rec_deadline:-}" ] && return 0
     case "$(recovery_now)" in
-        1000|2000|3000|3015) return 1;;
-        1015) return 0;;
-        *) return 2;;
+        1000|2000) return 0;;
+        *) return 30;;
     esac
 }
+recovery_probe() { [ "$(recovery_now)" != 1000 ] && return 2; return 0; }
 recovery_tick
 at 2000; recovery_tick
 [ "$(count)" = 0 ]
-recovery_probe() {
-    [ "$(count)" = 0 ] && return 1
-    return 2
-}
 at 3000; recovery_tick
 [ "$(count)" = 1 ]
 """)
@@ -170,7 +172,7 @@ recovery_post
         self.decisions("""
 recovery_allowed() {
     rec_reason=no-cellular-uplink
-    [ "$(count)" = 0 ] || [ "$(recovery_now)" -ge 1021 ] || return 30
+    [ "$(count)" = 1 ] && [ "$(recovery_now)" -ge 1021 ] || return 30
 }
 recovery_probe() { [ "$(count)" = 1 ]; }
 recovery_tick
@@ -182,6 +184,7 @@ recovery_tick
     def test_post_deadline_preserves_failure_for_retry_with_fresh_settings(self):
         for scenario, outcomes in (
             ("retry", ["post-failed", "post-healthy"]),
+            ("uplink-returns", ["post-failed"]),
             ("fresh-manual-off", ["post-failed"]),
             ("manual-off", ["post-unavailable"]),
             ("settings-error", ["post-unavailable"]),
@@ -220,7 +223,13 @@ busybox_fixture() {
         *) exit 90;;
     esac
 }
-uplink() { echo sipa_eth0; }
+uplink() {
+    if [ -n "${rec_deadline:-}" ] || { [ "$scenario" = uplink-returns ] && [ -s "$ROOT/attempts" ]; }; then
+        echo sipa_eth0
+    else
+        return 30
+    fi
+}
 recovery_boot() { echo fixture; }
 recovery_capture() { :; }
 recovery_redial() { recovery_now >> "$ROOT/attempts"; }
@@ -241,7 +250,7 @@ recovery_tick
                 self.assertEqual((directory / "attempts").read_text().splitlines(), expected_attempts)
 
     def test_real_redial_checks_safety_after_persisting_each_attempt(self):
-        for reason in ("manual-off", "airplane", "unknown", "no-uplink", "flush"):
+        for reason in ("manual-off", "airplane", "unknown", "uplink-unknown", "uplink-returns", "flush"):
             with self.subTest(reason=reason):
                 (self.root / "scenario").write_text(reason)
                 self.run_shell(self.clock + self.registered + """
@@ -254,7 +263,10 @@ recovery_setting() {
         airplane_mode_on) cat "$ROOT/air";;
     esac
 }
-uplink() { [ ! -e "$ROOT/no-uplink" ] && echo sipa_eth0; }
+uplink() {
+    [ ! -e "$ROOT/uplink-unknown" ] || return 29
+    if [ -n "${rec_deadline:-}" ] || [ -e "$ROOT/uplink-returns" ]; then echo sipa_eth0; else return 30; fi
+}
 recovery_timeout() { uplink; }
 recovery_flush() {
     read -r boot last streak a1 a2 a3 hold < "$rec_dir/state"
@@ -264,7 +276,7 @@ recovery_flush() {
         manual-off) echo 0 > "$ROOT/data";;
         airplane) echo 1 > "$ROOT/air";;
         unknown) echo null > "$ROOT/data";;
-        no-uplink) touch "$ROOT/no-uplink";;
+        uplink-unknown|uplink-returns) touch "$ROOT/$(cat "$ROOT/scenario")";;
         flush) return 1;;
     esac
 }
@@ -276,7 +288,7 @@ recovery_phone() {
     esac
 }
 rm -rf "$ROOT/recovery"
-rm -f "$ROOT/no-uplink" "$ROOT/toggles"
+rm -f "$ROOT/uplink-unknown" "$ROOT/uplink-returns" "$ROOT/toggles"
 echo 1 > "$ROOT/data"
 echo 0 > "$ROOT/air"
 recovery_tick
@@ -287,8 +299,8 @@ recovery_tick
     def test_reconfirmation_checks_uplink_and_state_write_failure_blocks_redial(self):
         self.decisions("""
 recovery_allowed() {
-    rec_reason=no-cellular-uplink
-    [ "$(recovery_now)" != 1015 ]
+    if [ "$(recovery_now)" = 1015 ]; then rec_reason=uplink-unknown; return 1; fi
+    return 30
 }
 recovery_tick
 [ "$(count)" = 0 ]
@@ -297,7 +309,7 @@ at 2000
 rc=0; recovery_tick || rc=$?
 [ "$rc" = 20 ] && [ "$(count)" = 0 ]
 """)
-        self.assertIn("skipped=no-cellular-uplink", (self.root / "recovery/events.log").read_text())
+        self.assertIn("skipped=uplink-unknown", (self.root / "recovery/events.log").read_text())
 
     def test_lifecycle_lock_skips_overlapping_tick(self):
         (self.root / "owner").write_text("f50-soft-router-v1\n")
@@ -345,7 +357,7 @@ rc=0; recovery_probe || rc=$?
 
     def test_interrupted_disable_is_rescued_but_manual_off_is_not(self):
         self.run_shell(self.registered + """
-rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000 rec_expected=uplink:sipa_eth0 rec_expected_slot=0
+rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000 rec_expected_slot=0
 mkdir "$rec_dir"
 recovery_flush() { [ ! -e "$ROOT/fail-flush" ]; }
 printf '1\n' > "$ROOT/data"
@@ -353,7 +365,7 @@ printf '0\n' > "$ROOT/air"
 recovery_setting() {
     case "$1" in mobile_data) cat "$ROOT/data";; airplane_mode_on) cat "$ROOT/air";; esac
 }
-uplink() { echo sipa_eth0; }
+uplink() { return 30; }
 recovery_boot() { echo "$rec_boot"; }
 recovery_now() { echo "$rec_now"; }
 recovery_phone() {
@@ -407,7 +419,11 @@ done
     def test_incident_cap_includes_post_redial_result(self):
         self.run_shell(self.clock + self.registered + """
 recovery_boot() { echo fixture; }
-recovery_allowed() { rec_if=sipa_eth0 rec_data=1 rec_air=0; }
+recovery_allowed() {
+    rec_if= rec_data=1 rec_air=0
+    [ -n "${rec_deadline:-}" ] || return 30
+    rec_if=sipa_eth0
+}
 recovery_probe() { rec_probes=$(printf '%600s' probe); return 1; }
 recovery_redial() { return 0; }
 df() { printf 'Filesystem blocks used available capacity mount\n/tmp 8000 1 7999 1%% /tmp\n'; }
@@ -444,14 +460,18 @@ recovery_tick
         (self.root / 'orphan').write_text(registry.replace('  Phone Id=0\n', '', 1))
         (self.root / 'ambiguous-phone').write_text(registry.replace(
             '  Phone Id=0\n', '  Phone Id=0\n  Phone Id=unknown\n', 1))
+        (self.root / 'partial-state').write_text(registry.replace('mDataRegState=0(IN_SERVICE)}',
+                                                                 'mDataRegState=0(IN_SERVICE),', 1))
+        (self.root / 'outside-phone').write_text(registry.replace('  Phone Id=0\n',
+                                                                 '  Phone Id=0\n  Other section:\n', 1))
         (self.root / 'both-registered').write_text(registry.replace(
             'mDataRegState=1(OUT_OF_SERVICE)', 'mDataRegState=0(IN_SERVICE)'))
         shared = ('success', 'dual', 'unknown-sim', 'voice-only', 'duplicate', 'truncated', 'dump-error',
-                  'orphan', 'ambiguous-phone',
+                  'orphan', 'ambiguous-phone', 'partial-state', 'outside-phone',
                   'uplink-unknown', 'slot-changes', 'registration-lost', 'post-budget-check',
                   'before-toggle-check', 'budget')
-        cases = [('missing', scenario) for scenario in (*shared, 'timeout', 'route-returns')]
-        cases += [('available', scenario) for scenario in (*shared, 'healthy-no-registration')]
+        cases = [('missing', scenario) for scenario in (*shared, 'timeout', 'route-returns', 'route-returns-timeout')]
+        cases += [('available', scenario) for scenario in ('probe-timeout', 'healthy-no-registration')]
         for uplink, scenario in cases:
             with self.subTest(uplink=uplink, scenario=scenario):
                 (self.root / 'scenario').write_text(scenario)
@@ -468,7 +488,7 @@ recovery_setting() {
 uplink() {
     if [ "$scenario" = uplink-unknown ]; then return 29; fi
     if [ "$uplink_mode" = available ] || [ -f "$ROOT/toggles" ] ||
-       { [ "$scenario" = route-returns ] && [ "$(recovery_now)" -ge 1015 ]; }; then
+       { [ "${scenario%-timeout}" = route-returns ] && [ "$(recovery_now)" -ge 1015 ]; }; then
         echo sipa_eth0; return 0
     fi
     return 30
@@ -488,7 +508,8 @@ recovery_timeout() {
             if [ "$scenario" = dump-error ]; then cat "$ROOT/registered"; return 1; fi
             if [ -f "$ROOT/unregistered" ]; then cat "$ROOT/voice-only"; return 0; fi
             case "$scenario" in
-                voice-only|duplicate|truncated|orphan|ambiguous-phone) cat "$ROOT/$scenario";;
+                voice-only|duplicate|truncated|orphan|ambiguous-phone|partial-state|outside-phone)
+                    cat "$ROOT/$scenario";;
                 slot-changes) cat "$ROOT/both-registered";;
                 registration-lost)
                     if [ "$(recovery_now)" -ge 1015 ]; then cat "$ROOT/voice-only"; else cat "$ROOT/registered"; fi;;
@@ -511,10 +532,7 @@ recovery_capture() {
 curl() {
     case "$*" in *'--interface if!sipa_eth0 '*--head*'https://'*) ;; *) exit 92;; esac
     touch "$ROOT/probes"
-    if [ "$scenario" = timeout ] ||
-       { [ "$uplink_mode" = available ] && [ "$scenario" != healthy-no-registration ] && [ ! -f "$ROOT/toggles" ]; }; then
-        echo '192.0.2.8 000 0.02 0.0 8.0'; return 28
-    fi
+    case "$scenario" in *timeout) echo '192.0.2.8 000 0.02 0.0 8.0'; return 28;; esac
     echo '192.0.2.8 204 0.02 0.03 0.04'
 }
 rm -f "$ROOT/unregistered"
@@ -524,7 +542,8 @@ fi
 recovery_tick
 case "$scenario" in
     success|timeout) [ "$(cat "$ROOT/toggles")" = "$(printf '1015 disable\n1019 enable')" ] && [ -f "$ROOT/probes" ];;
-    route-returns|healthy-no-registration) [ ! -f "$ROOT/toggles" ] && [ -f "$ROOT/probes" ];;
+    route-returns|route-returns-timeout|probe-timeout|healthy-no-registration)
+        [ ! -f "$ROOT/toggles" ] && [ -f "$ROOT/probes" ];;
     *) [ ! -f "$ROOT/toggles" ];;
 esac
 [ ! -e "$ROOT/recovery/pending" ]
@@ -532,7 +551,7 @@ esac
                 log = (self.root / 'recovery/events.log').read_text()
                 self.assertNotIn('fixture-private-value', log)
                 if scenario in ('success', 'timeout'):
-                    phase = 'probe=not-started stage=no-uplink' if uplink == 'missing' else 'www.baidu.com rc=28 stage=tls'
+                    phase = 'probe=not-started stage=no-uplink'
                     self.assertIn(f'failed=1 {phase}', log)
                     self.assertIn(f'failed=2 {phase}', log)
                     expected = 'post-healthy' if scenario == 'success' else 'post-failed'
@@ -542,6 +561,10 @@ esac
                     self.assertIn('skipped=uplink-unknown', log)
                 if scenario == 'healthy-no-registration':
                     self.assertIn('healthy www.baidu.com rc=0', log)
+                if scenario in ('probe-timeout', 'route-returns-timeout'):
+                    self.assertIn('www.baidu.com rc=28 stage=tls', log)
+                    self.assertNotIn('attempt=', log)
+                    self.assertEqual((self.root / 'recovery/state').read_text().split()[3:6], ['0'] * 3)
 
     def test_diagnostics_are_bounded_private_and_low_space_does_not_gate_recovery(self):
         self.run_shell(self.registered + """
@@ -559,7 +582,7 @@ recovery_log 'rotation'
 df() { printf 'Filesystem blocks used available capacity mount\n/tmp 8000 7900 100 99%% /tmp\n'; }
 recovery_boot() { echo fixture; }
 recovery_now() { echo "$rec_now"; }
-recovery_allowed() { return 0; }
+recovery_allowed() { return 30; }
 recovery_probe() { return 1; }
 recovery_redial() { touch "$ROOT/attempted"; return 1; }
 sleep() { :; }

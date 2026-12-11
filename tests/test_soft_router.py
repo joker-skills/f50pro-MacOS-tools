@@ -358,6 +358,10 @@ exit 1
                 self.link(interface)
                 with (self.root / "routes").open("a") as stream:
                     stream.write(f"default via 10.0.0.1 dev {interface} table extra\n")
+                    stream.write("local 127.0.0.1 dev lo table local proto kernel scope host\n")
+                if interface == "sipa_eth8":
+                    routes = self.root / "routes"
+                    routes.write_text(routes.read_text().replace("default ", "unicast 0.0.0.0/0 "))
                 before = {p.name: p.read_bytes() for p in self.root.iterdir()}
                 result = self.run_service("uplink")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -365,12 +369,14 @@ exit 1
                 self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
 
     def test_no_candidate_down_missing_address_linkdown_and_ambiguity(self):
-        for fault in ("none", "down", "no-ipv4", "linkdown", "ambiguous", "query"):
+        for fault in ("none", "down", "no-ipv4", "linkdown", "ambiguous", "unparseable", "query"):
             with self.subTest(fault=fault):
                 (self.root / "routes").write_text("")
                 (self.root / "addresses").write_text("1: lo: <LOOPBACK,UP> mtu 65536\n")
-                if fault != "none":
+                if fault not in ("none", "unparseable"):
                     self.link("sipa_eth0", up=fault != "down", ipv4=fault != "no-ipv4")
+                if fault == "unparseable":
+                    (self.root / "routes").write_text("route output unavailable\n")
                 if fault == "linkdown":
                     routes = self.root / "routes"
                     routes.write_text(routes.read_text().rstrip() + " linkdown\n")
@@ -379,7 +385,7 @@ exit 1
                 if fault == "query":
                     (self.root / "ip-fails").touch()
                 self.assertEqual(self.run_service("uplink").returncode,
-                                 29 if fault in ("ambiguous", "query") else 30)
+                                 29 if fault in ("ambiguous", "unparseable", "query") else 30)
                 result = self.run_service("start")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "active").exists())

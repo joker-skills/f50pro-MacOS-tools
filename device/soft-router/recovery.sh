@@ -77,40 +77,34 @@ recovery_registered_slot() {
     registry=$(recovery_timeout /system/bin/dumpsys telephony.registry 2>/dev/null) || return 1
     # Read only the current ServiceState for the ready slot. Never retain the dump.
     printf '%s\n' "$registry" | awk -v slot="$slot" '
+        { match($0, /^[[:space:]]*/); depth=RLENGTH }
         /^[[:space:]]*last known state:[[:space:]]*$/ {
             if (current) exit 1
-            current=1; next
+            current=1; current_depth=depth; next
         }
-        !current { next }
-        /^[[:space:]]*(local logs:|registrations:)/ { complete=1; exit }
-        /^[[:space:]]*Phone Id=/ {
-            if ($0 !~ /^[[:space:]]*Phone Id=[01][[:space:]]*$/) exit 1
-            match($0, /^[[:space:]]*/); indent=RLENGTH
+        !current || !NF { next }
+        depth <= current_depth && /^[[:space:]]*(local logs:|registrations:)/ { complete=1; exit }
+        depth <= current_depth { exit 1 }
+        !section_depth { section_depth=depth }
+        depth <= section_depth { phone=""; field_depth=0 }
+        /^[[:space:]]*Phone Id([[:space:]]|=|:|$)/ {
+            if (depth != section_depth || $0 !~ /^[[:space:]]*Phone Id=[01][[:space:]]*$/) exit 1
             phone=$0; sub(/^.*=/, "", phone); sub(/[[:space:]]+$/, "", phone)
             if (phone in seen) exit 1
             seen[phone]=1
             next
         }
-        /^[[:space:]]*mServiceState=/ && (phone in seen) && phone == slot {
-            match($0, /^[[:space:]]*/)
-            if (RLENGTH < indent || ++states != 1) exit 1
+        phone == "" { next }
+        !field_depth { field_depth=depth }
+        /^[[:space:]]*mServiceState=/ && depth == field_depth && phone == slot {
+            if (++states != 1) exit 1
             registered=($0 ~ /mServiceState=\{mVoiceRegState=[0-9]+(\([A-Z_]+\))?,[[:space:]]*mDataRegState=0(\(IN_SERVICE\))?[,}]/ &&
+                        $0 ~ /\}[[:space:]]*$/ && gsub(/\{/, "&") == gsub(/\}/, "&") &&
                         gsub(/mDataRegState=/, "&") == 1)
         }
         END { if (!(complete && states == 1 && registered)) exit 1 }' || return 1
     [ "$(recovery_timeout /system/bin/getprop gsm.sim.state 2>/dev/null)" = "$sim" ] || return 1
     printf '%s\n' "$slot"
-}
-
-recovery_observe() {
-    if recovery_allowed; then
-        rec_observed=uplink:${rec_if:-}
-    elif [ "$?" = 30 ]; then
-        rec_observed=missing
-        rec_probes='probe=not-started stage=no-uplink'
-    else
-        return 1
-    fi
 }
 
 recovery_registration() {
@@ -121,9 +115,11 @@ recovery_registration() {
 }
 
 recovery_confirm() {
+    local status=0
     # Read settings and uplink again after telephony, immediately before proceeding.
-    recovery_registration && [ "$rec_slot" = "${rec_expected_slot:-}" ] &&
-        recovery_observe && [ "$rec_observed" = "$rec_expected" ]
+    recovery_registration && [ "$rec_slot" = "${rec_expected_slot:-}" ] || return 1
+    recovery_allowed || status=$?
+    [ "$status" = 30 ]
 }
 
 # HEAD gets the TLS and HTTP result without transferring or retaining a body.
@@ -330,28 +326,32 @@ recovery_tick() (
     fi
     rec_reason=boot-grace
     rec_probes=
-    rec_expected=
     recovery_save || exit 20
     for round in 1 2; do
-        if [ "$rec_now" -lt 60 ] || ! recovery_observe; then
-            recovery_log "skipped=$rec_reason mobile_data=${rec_data:-unknown} airplane_mode=${rec_air:-unknown} $rec_probes" || :
-            exit 0
-        fi
-        case "$rec_observed" in
-            missing) result=1;;
-            *) result=0; recovery_probe || result=$?;;
-        esac
-        case "$result" in
-            0) recovery_log "healthy $rec_probes" || :; exit 0;;
-            1) recovery_log "failed=$round $rec_probes" || :;;
-            *) recovery_log "probe-unavailable $rec_probes" || :; exit 0;;
+        status=0
+        { [ "$rec_now" -ge 60 ] && recovery_allowed; } || status=$?
+        case "$status" in
+            0)
+                result=0
+                recovery_probe || result=$?
+                case "$result" in
+                    0) recovery_log "healthy $rec_probes" || :;;
+                    1) recovery_log "probe-failed $rec_probes" || :;;
+                    *) recovery_log "probe-unavailable $rec_probes" || :;;
+                esac
+                exit 0;;
+            30)
+                rec_probes='probe=not-started stage=no-uplink'
+                recovery_log "failed=$round $rec_probes" || :;;
+            *)
+                recovery_log "skipped=$rec_reason mobile_data=${rec_data:-unknown} airplane_mode=${rec_air:-unknown}" || :
+                exit 0;;
         esac
         if ! recovery_registration; then
             recovery_log "skipped=$rec_reason" || :
             exit 0
         fi
         if [ "$round" = 1 ]; then
-            rec_expected=$rec_observed
             rec_expected_slot=$rec_slot
             if [ "$rec_now" -lt "$hold" ] ||
                 { [ "$a1" -ne 0 ] && [ "$((rec_now - a1))" -lt 600 ]; } ||
@@ -359,7 +359,7 @@ recovery_tick() (
                 exit 0
             fi
             sleep 15
-        elif [ "$rec_observed" != "$rec_expected" ] || [ "$rec_slot" != "$rec_expected_slot" ]; then
+        elif [ "$rec_slot" != "$rec_expected_slot" ]; then
             recovery_log 'skipped=observation-changed' || :
             exit 0
         fi

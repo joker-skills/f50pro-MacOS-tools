@@ -7,10 +7,22 @@ uplink() {
     addresses=$(/system/bin/ip -4 addr show) || return 29
     # 30 confirms no usable uplink. Read failures and ambiguous output stay at 29.
     printf '%s\n' "$routes" '--F50-ADDRESSES--' "$addresses" | awk '
+        function ipv4_prefix(value, parts, octet, n, i) {
+            n=split(value, parts, "/")
+            if (n > 2 || (n == 2 && (parts[2] !~ /^[0-9]+$/ || parts[2] > 32)) ||
+                split(parts[1], octet, ".") != 4) return 0
+            for (i=1; i<=4; i++) if (octet[i] !~ /^[0-9]+$/ || octet[i] > 255) return 0
+            return 1
+        }
         $0 == "--F50-ADDRESSES--" { addresses=1; next }
-        !addresses && $1 == "default" && $0 !~ /(^| )linkdown( |$)/ {
+        !addresses && NF {
+            dest=($1 ~ /^(unicast|local|broadcast|multicast|anycast|blackhole|unreachable|prohibit|throw|nat|xresolve)$/ ? 2 : 1)
+            is_default=($dest == "default" || $dest == "0.0.0.0/0")
+            if (!is_default && !ipv4_prefix($dest)) { unknown=1; next }
+            if (!is_default || (dest == 2 && $1 != "unicast") ||
+                $0 ~ /(^|[[:space:]])linkdown([[:space:]]|$)/) next
             hasdev=0
-            for (i=1; i<NF; i++) if ($i == "dev") {
+            for (i=dest+1; i<NF; i++) if ($i == "dev") {
                 hasdev=1
                 if ($(i+1) ~ /^sipa_eth[0-9]+$/) route[$(i+1)]=1
             }
@@ -22,10 +34,8 @@ uplink() {
             up=($0 ~ /<([^>]*,)?UP(,|>)/)
         }
         addresses && up && dev ~ /^sipa_eth[0-9]+$/ && $1 == "inet" && / scope global( |$)/ {
-            if (split($2, cidr, "/") != 2 || cidr[2] !~ /^[0-9]+$/ || cidr[2] > 32 ||
-                split(cidr[1], octet, ".") != 4) { unknown=1; next }
-            for (i=1; i<=4; i++) if (octet[i] !~ /^[0-9]+$/ || octet[i] > 255) { unknown=1; next }
-            if (cidr[1] != "0.0.0.0") ipv4[dev]=1
+            if ($2 !~ /\// || !ipv4_prefix($2)) { unknown=1; next }
+            if ($2 !~ /^0\.0\.0\.0\//) ipv4[dev]=1
         }
         END {
             for (dev in route) {
