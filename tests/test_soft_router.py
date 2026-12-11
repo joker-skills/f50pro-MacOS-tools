@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 import tempfile
@@ -493,6 +494,7 @@ class LifecycleTest(unittest.TestCase):
                 "ROOT=/data/adb/f50-soft-router", f"ROOT={root}")
             script = script.replace("/system/bin/", str(root) + "/")
             script = script.replace("/data/adb/magisk/busybox ash", "sh")
+            script = script.replace("/data/adb/magisk/busybox awk", "/usr/bin/awk")
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 1)
             self.assertFalse((root / "actions").exists())
@@ -524,6 +526,7 @@ fi
                 "ROOT=/data/adb/f50-soft-router", f"ROOT={root}")
             script = script.replace("/system/bin/", str(root) + "/")
             script = script.replace("/data/adb/magisk/busybox ash", "sh")
+            script = script.replace("/data/adb/magisk/busybox awk", "/usr/bin/awk")
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 0)
             self.assertEqual((root / "actions").read_text(), "uplink\nuplink\nboot\n")
@@ -533,8 +536,14 @@ fi
             self.assertEqual((root / "actions").read_text().splitlines(), ["uplink"] * 180)
 
     def test_boot_lan_gate_accepts_migrated_private_subnet_and_rejects_invalid_addresses(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        busybox = Path(directory.name) / "busybox"
+        busybox.write_text('#!/bin/sh\n[ "$1" = awk ] || exit 99\nshift\nexec /usr/bin/awk "$@"\n')
+        busybox.chmod(0o700)
         script = (MODULE.parent / "boot.sh").read_text().split("\ncount=0", 1)[0]
         script = script.replace("/system/bin/ip -4 addr show dev br0", 'printf "%s\\n" "$1"')
+        script = script.replace("/data/adb/magisk/busybox", shlex.quote(str(busybox)))
         script += '\nlan_ready "$1"'
         for cidr, expected in (("192.168.0.1/24", 0), ("192.168.86.1/24", 0), ("172.31.80.1/20", 0),
                                ("10.5.0.1/16", 0), ("", 1), ("203.0.113.1/24", 1),
@@ -542,7 +551,9 @@ fi
                                ("192.168.86.1/32", 1), ("192.168.86.1/15", 1), ("10.256.0.1/16", 1)):
             with self.subTest(cidr=cidr):
                 address = f"    inet {cidr} scope global br0" if cidr else "3: br0: <UP>"
-                self.assertEqual(subprocess.run(["sh", "-c", script, "--", address]).returncode, expected)
+                result = subprocess.run(["/bin/sh", "-c", script, "--", address],
+                                        env={**os.environ, "PATH": directory.name}, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_apply_restore_reapply_real_shell(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1332,6 +1343,7 @@ kill() { echo "$*" >> signals; return 1; }
         boot = boot.replace('/system/bin/getprop', str(self.root / 'getprop'))
         boot = boot.replace('/system/bin/ip', str(self.root / 'boot-ip'))
         boot = boot.replace('/data/adb/magisk/busybox ash', 'sh').replace('$ROOT/service.sh', '$ROOT/runner')
+        boot = boot.replace('/data/adb/magisk/busybox awk', '/usr/bin/awk')
         record = '''
 record() {
     case "$1" in mihomo) pid=91;; tailscaled) pid=92;; esac

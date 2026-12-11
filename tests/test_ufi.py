@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import sys
 import unittest
 from urllib.error import HTTPError
@@ -82,6 +83,7 @@ class FlattenTest(unittest.TestCase):
 class USBAutomaticRequestTest(unittest.TestCase):
     def setUp(self):
         self.nic = Nic('en13', 'F50 Pro', '192.168.86.15', '192.168.86.1', 13)
+        self.socket_factory = socket.socket
         self.sock = Mock()
         self.sock.makefile.side_effect = lambda mode: io.BytesIO(
             b'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}')
@@ -135,6 +137,23 @@ class USBAutomaticRequestTest(unittest.TestCase):
         with self.assertRaises(UfiError):
             usb_opener(self.nic).open('https://192.168.86.1/')
         self.assertEqual(self.sock.connect.call_count, 1)
+
+    def test_web_request_preserves_default_and_explicit_socket_timeouts(self):
+        url = 'http://192.168.86.1/index.html'
+        with self.socket_factory(socket.AF_INET, socket.SOCK_STREAM) as timeout_socket:
+            # Exercise the real timeout type check without connecting to a device.
+            self.sock.settimeout.side_effect = timeout_socket.settimeout
+            for kwargs, expected in (({}, 9.0), ({'timeout': 2.0}, 2.0), ({'timeout': None}, None)):
+                with self.subTest(kwargs=kwargs):
+                    timeout_socket.settimeout(9.0)
+                    self.sock.reset_mock()
+                    with usb_opener(self.nic).open(url, **kwargs) as response:
+                        self.assertEqual(response.read(), b'{}')
+                    self.assertEqual(timeout_socket.gettimeout(), expected)
+                    calls = [call.settimeout(expected)] if kwargs else []
+                    calls.extend([call.setsockopt(socket.IPPROTO_IP, 25, 13),
+                                  call.bind(('192.168.86.15', 0)), call.connect(('192.168.86.1', 80))])
+                    self.assertEqual(self.sock.mock_calls[:len(calls)], calls)
 
     def test_manual_host_remains_an_explicit_override(self):
         self.mocks['f50pro.state.find_nic'].return_value = None

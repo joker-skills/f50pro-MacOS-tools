@@ -55,7 +55,8 @@ def usb_opener(nic: Nic) -> urllib.request.OpenerDirector:
             # Never resolve the destination or let an unbound socket connect first.
             self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             try:
-                self.sock.settimeout(self.timeout)
+                if self.timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    self.sock.settimeout(self.timeout)
                 self.sock.setsockopt(socket.IPPROTO_IP, _IP_BOUND_IF, nic.index)
                 self.sock.bind((nic.ip, 0))
                 self.sock.connect((nic.gateway, 80))

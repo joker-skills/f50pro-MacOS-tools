@@ -5,7 +5,7 @@ service() { /data/adb/magisk/busybox ash "$ROOT/service.sh" "$@"; }
 lan_ready() {
     local addresses
     addresses=$(/system/bin/ip -4 addr show dev br0) || return 1
-    printf '%s\n' "$addresses" | awk '
+    printf '%s\n' "$addresses" | /data/adb/magisk/busybox awk '
         $1 == "inet" && $0 !~ /(^|[[:space:]])(tentative|dadfailed)([[:space:]]|$)/ {
             if (split($2, cidr, "/") != 2 || cidr[2] !~ /^[0-9]+$/ ||
                 cidr[2] < 1 || cidr[2] > 30 || split(cidr[1], a, ".") != 4) next
