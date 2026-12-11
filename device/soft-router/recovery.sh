@@ -83,14 +83,15 @@ recovery_registered_slot() {
         }
         !current { next }
         /^[[:space:]]*(local logs:|registrations:)/ { complete=1; exit }
-        /^[[:space:]]*Phone Id=[0-9]+[[:space:]]*$/ {
+        /^[[:space:]]*Phone Id=/ {
+            if ($0 !~ /^[[:space:]]*Phone Id=[01][[:space:]]*$/) exit 1
             match($0, /^[[:space:]]*/); indent=RLENGTH
             phone=$0; sub(/^.*=/, "", phone); sub(/[[:space:]]+$/, "", phone)
-            if (phone in seen || phone !~ /^[01]$/) exit 1
+            if (phone in seen) exit 1
             seen[phone]=1
             next
         }
-        /^[[:space:]]*mServiceState=/ && phone == slot {
+        /^[[:space:]]*mServiceState=/ && (phone in seen) && phone == slot {
             match($0, /^[[:space:]]*/)
             if (RLENGTH < indent || ++states != 1) exit 1
             registered=($0 ~ /mServiceState=\{mVoiceRegState=[0-9]+(\([A-Z_]+\))?,[[:space:]]*mDataRegState=0(\(IN_SERVICE\))?[,}]/ &&
@@ -102,28 +103,27 @@ recovery_registered_slot() {
 }
 
 recovery_observe() {
-    local slot
     if recovery_allowed; then
         rec_observed=uplink:${rec_if:-}
     elif [ "$?" = 30 ]; then
+        rec_observed=missing
         rec_probes='probe=not-started stage=no-uplink'
-        if ! slot=$(recovery_registered_slot); then
-            rec_reason=sim-or-packet-registration-unconfirmed
-            return 1
-        fi
-        rec_observed=missing:$slot
     else
         return 1
     fi
 }
 
+recovery_registration() {
+    rec_slot=$(recovery_registered_slot) || {
+        rec_reason=sim-or-packet-registration-unconfirmed
+        return 1
+    }
+}
+
 recovery_confirm() {
-    recovery_observe && [ "$rec_observed" = "$rec_expected" ] || return 1
-    case "$rec_observed" in
-        missing:*)
-            # A route or settings change while reading telephony cancels the toggle.
-            if recovery_allowed; then return 1; else [ "$?" = 30 ]; fi;;
-    esac
+    # Read settings and uplink again after telephony, immediately before proceeding.
+    recovery_registration && [ "$rec_slot" = "${rec_expected_slot:-}" ] &&
+        recovery_observe && [ "$rec_observed" = "$rec_expected" ]
 }
 
 # HEAD gets the TLS and HTTP result without transferring or retaining a body.
@@ -338,7 +338,7 @@ recovery_tick() (
             exit 0
         fi
         case "$rec_observed" in
-            missing:*) result=1;;
+            missing) result=1;;
             *) result=0; recovery_probe || result=$?;;
         esac
         case "$result" in
@@ -346,15 +346,20 @@ recovery_tick() (
             1) recovery_log "failed=$round $rec_probes" || :;;
             *) recovery_log "probe-unavailable $rec_probes" || :; exit 0;;
         esac
+        if ! recovery_registration; then
+            recovery_log "skipped=$rec_reason" || :
+            exit 0
+        fi
         if [ "$round" = 1 ]; then
             rec_expected=$rec_observed
+            rec_expected_slot=$rec_slot
             if [ "$rec_now" -lt "$hold" ] ||
                 { [ "$a1" -ne 0 ] && [ "$((rec_now - a1))" -lt 600 ]; } ||
                 { [ "$a3" -ne 0 ] && [ "$((rec_now - a3))" -lt 3600 ]; }; then
                 exit 0
             fi
             sleep 15
-        elif [ "$rec_observed" != "$rec_expected" ]; then
+        elif [ "$rec_observed" != "$rec_expected" ] || [ "$rec_slot" != "$rec_expected_slot" ]; then
             recovery_log 'skipped=observation-changed' || :
             exit 0
         fi

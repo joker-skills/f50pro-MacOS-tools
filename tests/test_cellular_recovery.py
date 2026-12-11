@@ -37,8 +37,10 @@ sleep() { at "$(($(recovery_now) + $1))"; }
 at 1000
 """
 
+    registered = 'recovery_registered_slot() { echo 0; }\n'
+
     def decisions(self, script):
-        return self.run_shell(self.clock + """
+        return self.run_shell(self.clock + self.registered + """
 boot=fixture-one
 recovery_boot() { echo "$boot"; }
 recovery_allowed() { return 0; }
@@ -186,7 +188,7 @@ recovery_tick
         ):
             with self.subTest(scenario=scenario):
                 (self.root / "scenario").write_text(scenario)
-                self.run_shell(self.clock + """
+                self.run_shell(self.clock + self.registered + """
 scenario=$(cat "$ROOT/scenario")
 ROOT=$ROOT/$scenario
 mkdir "$ROOT"
@@ -242,7 +244,7 @@ recovery_tick
         for reason in ("manual-off", "airplane", "unknown", "no-uplink", "flush"):
             with self.subTest(reason=reason):
                 (self.root / "scenario").write_text(reason)
-                self.run_shell(self.clock + """
+                self.run_shell(self.clock + self.registered + """
 recovery_boot() { echo fixture; }
 recovery_capture() { :; }
 recovery_probe() { return 1; }
@@ -342,8 +344,8 @@ rc=0; recovery_probe || rc=$?
 """)
 
     def test_interrupted_disable_is_rescued_but_manual_off_is_not(self):
-        self.run_shell("""
-rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000 rec_expected=uplink:sipa_eth0
+        self.run_shell(self.registered + """
+rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000 rec_expected=uplink:sipa_eth0 rec_expected_slot=0
 mkdir "$rec_dir"
 recovery_flush() { [ ! -e "$ROOT/fail-flush" ]; }
 printf '1\n' > "$ROOT/data"
@@ -403,7 +405,7 @@ done
 """)
 
     def test_incident_cap_includes_post_redial_result(self):
-        self.run_shell(self.clock + """
+        self.run_shell(self.clock + self.registered + """
 recovery_boot() { echo fixture; }
 recovery_allowed() { rec_if=sipa_eth0 rec_data=1 rec_air=0; }
 recovery_probe() { rec_probes=$(printf '%600s' probe); return 1; }
@@ -420,7 +422,7 @@ recovery_tick
         self.assertLessEqual(len(incident), 8192)
         self.assertEqual(incident[7680:].count(b"attempt=post-failed"), 2)
 
-    def test_missing_uplink_requires_same_ready_registered_slot_and_successful_https(self):
+    def test_redial_requires_same_ready_registered_slot_and_successful_https(self):
         registry = ("last known state:\n"
                     "  Phone Id=0\n"
                     "    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=0(IN_SERVICE)}\n"
@@ -439,16 +441,25 @@ recovery_tick
             '    mDataConnectionState=2',
             '    mServiceState={mVoiceRegState=0, mDataRegState=0}'))
         (self.root / 'truncated').write_text(registry.split('local logs:')[0])
+        (self.root / 'orphan').write_text(registry.replace('  Phone Id=0\n', '', 1))
+        (self.root / 'ambiguous-phone').write_text(registry.replace(
+            '  Phone Id=0\n', '  Phone Id=0\n  Phone Id=unknown\n', 1))
         (self.root / 'both-registered').write_text(registry.replace(
             'mDataRegState=1(OUT_OF_SERVICE)', 'mDataRegState=0(IN_SERVICE)'))
-        for scenario in ('success', 'timeout', 'dual', 'unknown-sim', 'voice-only', 'duplicate',
-                         'truncated', 'dump-error', 'uplink-unknown', 'route-returns', 'slot-changes',
-                         'post-budget-check', 'before-toggle-check', 'budget'):
-            with self.subTest(scenario=scenario):
+        shared = ('success', 'dual', 'unknown-sim', 'voice-only', 'duplicate', 'truncated', 'dump-error',
+                  'orphan', 'ambiguous-phone',
+                  'uplink-unknown', 'slot-changes', 'registration-lost', 'post-budget-check',
+                  'before-toggle-check', 'budget')
+        cases = [('missing', scenario) for scenario in (*shared, 'timeout', 'route-returns')]
+        cases += [('available', scenario) for scenario in (*shared, 'healthy-no-registration')]
+        for uplink, scenario in cases:
+            with self.subTest(uplink=uplink, scenario=scenario):
                 (self.root / 'scenario').write_text(scenario)
+                (self.root / 'uplink-mode').write_text(uplink)
                 self.run_shell(self.clock + """
 scenario=$(cat "$ROOT/scenario")
-rm -rf "$ROOT/recovery"; rm -f "$ROOT/toggles" "$ROOT/probes" "$ROOT/recovery-result"
+uplink_mode=$(cat "$ROOT/uplink-mode")
+rm -rf "$ROOT/recovery"; rm -f "$ROOT/toggles" "$ROOT/probes"
 recovery_boot() { echo fixture; }
 recovery_setting() {
     case "$1" in mobile_data) if [ -f "$ROOT/off" ]; then echo 0; else echo 1; fi;;
@@ -456,7 +467,8 @@ recovery_setting() {
 }
 uplink() {
     if [ "$scenario" = uplink-unknown ]; then return 29; fi
-    if [ -f "$ROOT/toggles" ] || { [ "$scenario" = route-returns ] && [ "$(recovery_now)" -ge 1015 ]; }; then
+    if [ "$uplink_mode" = available ] || [ -f "$ROOT/toggles" ] ||
+       { [ "$scenario" = route-returns ] && [ "$(recovery_now)" -ge 1015 ]; }; then
         echo sipa_eth0; return 0
     fi
     return 30
@@ -468,6 +480,7 @@ recovery_timeout() {
             case "$scenario" in
                 dual) echo LOADED,READY;;
                 unknown-sim) echo LOADED,UNKNOWN;;
+                healthy-no-registration) exit 93;;
                 slot-changes) if [ "$(recovery_now)" -ge 1015 ]; then echo ABSENT,LOADED; else echo LOADED,ABSENT; fi;;
                 *) echo LOADED,ABSENT;;
             esac;;
@@ -475,8 +488,10 @@ recovery_timeout() {
             if [ "$scenario" = dump-error ]; then cat "$ROOT/registered"; return 1; fi
             if [ -f "$ROOT/unregistered" ]; then cat "$ROOT/voice-only"; return 0; fi
             case "$scenario" in
-                voice-only|duplicate|truncated) cat "$ROOT/$scenario";;
+                voice-only|duplicate|truncated|orphan|ambiguous-phone) cat "$ROOT/$scenario";;
                 slot-changes) cat "$ROOT/both-registered";;
+                registration-lost)
+                    if [ "$(recovery_now)" -ge 1015 ]; then cat "$ROOT/voice-only"; else cat "$ROOT/registered"; fi;;
                 *) cat "$ROOT/registered";;
             esac;;
         *'service.sh uplink') uplink;;
@@ -488,13 +503,18 @@ recovery_phone() {
     case "$1" in disable) touch "$ROOT/off";; enable) rm "$ROOT/off";; esac
 }
 recovery_capture() {
-    [ "$rec_if" = '' ] && [ "$rec_probes" = 'probe=not-started stage=no-uplink' ] || exit 91
+    if [ "$uplink_mode" = missing ]; then
+        [ "$rec_if" = '' ] && [ "$rec_probes" = 'probe=not-started stage=no-uplink' ] || exit 91
+    fi
     [ "$scenario" != post-budget-check ] || touch "$ROOT/unregistered"
 }
 curl() {
     case "$*" in *'--interface if!sipa_eth0 '*--head*'https://'*) ;; *) exit 92;; esac
     touch "$ROOT/probes"
-    if [ "$scenario" = timeout ]; then echo '192.0.2.8 000 0.02 0.0 8.0'; return 28; fi
+    if [ "$scenario" = timeout ] ||
+       { [ "$uplink_mode" = available ] && [ "$scenario" != healthy-no-registration ] && [ ! -f "$ROOT/toggles" ]; }; then
+        echo '192.0.2.8 000 0.02 0.0 8.0'; return 28
+    fi
     echo '192.0.2.8 204 0.02 0.03 0.04'
 }
 rm -f "$ROOT/unregistered"
@@ -504,20 +524,27 @@ fi
 recovery_tick
 case "$scenario" in
     success|timeout) [ "$(cat "$ROOT/toggles")" = "$(printf '1015 disable\n1019 enable')" ] && [ -f "$ROOT/probes" ];;
-    route-returns) [ ! -f "$ROOT/toggles" ] && [ -f "$ROOT/probes" ];;
-    *) [ ! -f "$ROOT/toggles" ] && [ ! -f "$ROOT/probes" ];;
+    route-returns|healthy-no-registration) [ ! -f "$ROOT/toggles" ] && [ -f "$ROOT/probes" ];;
+    *) [ ! -f "$ROOT/toggles" ];;
 esac
+[ ! -e "$ROOT/recovery/pending" ]
 """)
                 log = (self.root / 'recovery/events.log').read_text()
                 self.assertNotIn('fixture-private-value', log)
                 if scenario in ('success', 'timeout'):
-                    self.assertIn('failed=1 probe=not-started stage=no-uplink', log)
-                    self.assertIn('failed=2 probe=not-started stage=no-uplink', log)
+                    phase = 'probe=not-started stage=no-uplink' if uplink == 'missing' else 'www.baidu.com rc=28 stage=tls'
+                    self.assertIn(f'failed=1 {phase}', log)
+                    self.assertIn(f'failed=2 {phase}', log)
                     expected = 'post-healthy' if scenario == 'success' else 'post-failed'
                     self.assertIn(f'attempt={expected}', log)
+                if scenario == 'uplink-unknown':
+                    self.assertFalse((self.root / 'probes').exists())
+                    self.assertIn('skipped=uplink-unknown', log)
+                if scenario == 'healthy-no-registration':
+                    self.assertIn('healthy www.baidu.com rc=0', log)
 
     def test_diagnostics_are_bounded_private_and_low_space_does_not_gate_recovery(self):
-        self.run_shell("""
+        self.run_shell(self.registered + """
 umask 077
 rec_dir=$ROOT/recovery rec_now=1200 rec_boot=fixture rec_if=sipa_eth0 rec_data=1 rec_air=0 rec_probes=fixture
 mkdir "$rec_dir"
