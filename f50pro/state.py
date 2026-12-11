@@ -10,7 +10,7 @@ import datetime as _dt
 from typing import Any, Dict, List, Optional
 
 from .net import Nic, find_nic, management_url
-from .ufi import UfiClient, UfiError
+from .ufi import UfiClient, UfiError, usb_opener
 
 SCHEMA = 1
 
@@ -141,6 +141,7 @@ def _empty(nic: Optional[Nic]) -> Dict[str, Any]:
             'name': nic.name if nic else None,
             'ip': nic.ip if nic else None,
             'gateway': nic.gateway if nic else None,
+            'management_url': None,
         },
         'device': {'hardware': None, 'firmware': None},
         'network': {
@@ -204,18 +205,26 @@ def normalize(raw: Dict[str, Any], nic: Optional[Nic] = None,
 
 def collect(base_url: Optional[str] = None, nic: Optional[Nic] = None,
             client: Optional[UfiClient] = None, timeout: float = 6.0,
-            today: Optional[_dt.date] = None) -> Dict[str, Any]:
+            today: Optional[_dt.date] = None, *, interface: Optional[str] = None) -> Dict[str, Any]:
     '''采样一次，返回状态契约；失败时 online=False 且带 error 文本。'''
-    nic = nic if nic is not None else find_nic()
+    automatic = base_url is None and client is None
+    if automatic or nic is None:
+        nic = find_nic(name=interface if nic is None else nic.name)
     result = _empty(nic)
-    if client is None:
-        client = UfiClient(base_url or management_url(nic), timeout=timeout)
     try:
+        endpoint = management_url(nic) if automatic else None
+        if automatic and not endpoint:
+            raise UfiError('未找到具有当前 DHCP 地址和同链路网关的唯一 F50 USB 网卡')
+        if client is None:
+            opener = usb_opener(nic) if automatic else None
+            client = UfiClient(endpoint if automatic else base_url, timeout=timeout, opener=opener)
         raw = client.status()
+        status = normalize(raw, nic=nic, today=today)
     except UfiError as exc:
         result['error'] = str(exc)
         return result
     except Exception as exc:
         result['error'] = '采样失败: %s' % exc
         return result
-    return normalize(raw, nic=nic, today=today)
+    status['interface']['management_url'] = endpoint
+    return status

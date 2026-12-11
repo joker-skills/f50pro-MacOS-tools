@@ -125,6 +125,13 @@ def private_write(path, data):
         stream.write(json.dumps(data, indent=2) + "\n")
 
 
+def require_deployment_target(record, serial):
+    # Existing manifests pin the original ADB endpoint. Even identical files on
+    # a new endpoint cannot authenticate it as the same handset.
+    if record.get("serial") != serial:
+        raise OperationError("Deployment target differs from its recorded ADB endpoint")
+
+
 def apply(args, device):
     if not re.fullmatch(r"[0-9a-f]{40}", args.source_oid or ""):
         raise OperationError("A full source commit OID is required")
@@ -147,6 +154,7 @@ def apply(args, device):
     exists = device.require(f"if [ -e {ROOT} ]; then echo exists; else echo absent; fi").strip()
     if exists == b"exists":
         device.require(f"[ ! -L {ROOT} ] && [ \"$(cat {ROOT}/owner)\" = f50-soft-router-v1 ]")
+        require_deployment_target(json.loads(device.require(f"cat {ROOT}/deployment.json")), args.serial)
         if device.service("check").returncode != 10:
             raise OperationError("Existing deployment is not verifiably stopped")
     elif exists != b"absent":
@@ -380,6 +388,7 @@ def updates_install(args, device):
     if boot.returncode == 0:
         originals["boot-entry"] = boot.stdout
     baseline = json.loads(originals["deployment.json"])
+    require_deployment_target(baseline, args.serial)
     expected_baseline = {"config.json": baseline["config_sha256"],
                          "service.sh": baseline["service_sha256"],
                          "boot.sh": baseline["scripts_sha256"]["boot.sh"]}
@@ -654,6 +663,7 @@ def recovery_install(args, device):
         raise OperationError("Recovery needs a healthy updates-enabled deployment")
     base_manifest = device.require(f"cat {ROOT}/deployment.json")
     baseline = json.loads(base_manifest)
+    require_deployment_target(baseline, args.serial)
     paths = recovery_paths(baseline["autostart"])
     originals = {n: device.require(f"cat {paths[n]}") for n in paths
                  if n not in ("recovery.sh", "recovery.enabled")}
@@ -969,7 +979,8 @@ def main():
             result = check(args, device)
         elif args.command in ("restore", "restore-check"):
             record = json.loads((Path(args.state_dir) / "deployment.json").read_text())
-            if record["serial"] != args.serial or record["source_oid"] != args.source_oid:
+            require_deployment_target(record, args.serial)
+            if record["source_oid"] != args.source_oid:
                 raise OperationError("Restore target differs from saved baseline")
             response = device.shell(f"cat {ROOT}/deployment.json")
             try:
@@ -992,6 +1003,7 @@ def main():
                 raise OperationError("Deployment is not healthy")
             base = f"{ROOT}/tailscale --socket={ROOT}/tailscaled.sock "
             if args.command == "login":
+                require_deployment_target(json.loads(device.require(f"cat {ROOT}/deployment.json")), args.serial)
                 response = device.shell(base + "up --accept-dns=false --accept-routes=false --shields-up --timeout=20s")
                 output = (response.stdout + response.stderr).decode()
                 urls = re.findall(r"https://login\.tailscale\.com/[A-Za-z0-9/_-]+", output)

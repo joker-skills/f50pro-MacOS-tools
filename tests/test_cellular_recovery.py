@@ -168,7 +168,7 @@ recovery_post
         self.decisions("""
 recovery_allowed() {
     rec_reason=no-cellular-uplink
-    [ "$(count)" = 0 ] || [ "$(recovery_now)" -ge 1021 ]
+    [ "$(count)" = 0 ] || [ "$(recovery_now)" -ge 1021 ] || return 30
 }
 recovery_probe() { [ "$(count)" = 1 ]; }
 recovery_tick
@@ -332,7 +332,10 @@ curl() {
 }
 recovery_probe
 [ "$(wc -l < "$ROOT/probes")" -eq 2 ]
-case "$rec_probes" in *'www.qq.com rc=0 ip/http/connect/tls/total=2.3.4.5 501 '*) ;; *) exit 91;; esac
+case "$rec_probes" in
+    *'www.baidu.com rc=28 stage=tls '*'www.qq.com rc=0 stage=http ip/http/connect/tls/total=2.3.4.5 501 '*) ;;
+    *) exit 91;;
+esac
 curl() { return 45; }
 rc=0; recovery_probe || rc=$?
 [ "$rc" = 2 ]
@@ -340,7 +343,7 @@ rc=0; recovery_probe || rc=$?
 
     def test_interrupted_disable_is_rescued_but_manual_off_is_not(self):
         self.run_shell("""
-rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000
+rec_dir=$ROOT/recovery rec_boot=fixture rec_now=1000 rec_expected=uplink:sipa_eth0
 mkdir "$rec_dir"
 recovery_flush() { [ ! -e "$ROOT/fail-flush" ]; }
 printf '1\n' > "$ROOT/data"
@@ -417,6 +420,102 @@ recovery_tick
         self.assertLessEqual(len(incident), 8192)
         self.assertEqual(incident[7680:].count(b"attempt=post-failed"), 2)
 
+    def test_missing_uplink_requires_same_ready_registered_slot_and_successful_https(self):
+        registry = ("last known state:\n"
+                    "  Phone Id=0\n"
+                    "    mServiceState={mVoiceRegState=1(OUT_OF_SERVICE), mDataRegState=0(IN_SERVICE)}\n"
+                    "    mDataConnectionState=2\n"
+                    "  Phone Id=1\n"
+                    "    mServiceState={mVoiceRegState=0(IN_SERVICE), mDataRegState=1(OUT_OF_SERVICE)}\n"
+                    "local logs:\n"
+                    "  Phone Id=0\n"
+                    "    mServiceState={mVoiceRegState=0, mDataRegState=1}\n"
+                    "    fixture-private-value\n")
+        (self.root / 'registered').write_text(registry)
+        (self.root / 'voice-only').write_text(registry.replace(
+            'mDataRegState=0(IN_SERVICE)', 'mDataRegState=1(OUT_OF_SERVICE)', 1).replace(
+            'mDataRegState=1}', 'mDataRegState=0}', 1))
+        (self.root / 'duplicate').write_text(registry.replace(
+            '    mDataConnectionState=2',
+            '    mServiceState={mVoiceRegState=0, mDataRegState=0}'))
+        (self.root / 'truncated').write_text(registry.split('local logs:')[0])
+        (self.root / 'both-registered').write_text(registry.replace(
+            'mDataRegState=1(OUT_OF_SERVICE)', 'mDataRegState=0(IN_SERVICE)'))
+        for scenario in ('success', 'timeout', 'dual', 'unknown-sim', 'voice-only', 'duplicate',
+                         'truncated', 'dump-error', 'uplink-unknown', 'route-returns', 'slot-changes',
+                         'post-budget-check', 'before-toggle-check', 'budget'):
+            with self.subTest(scenario=scenario):
+                (self.root / 'scenario').write_text(scenario)
+                self.run_shell(self.clock + """
+scenario=$(cat "$ROOT/scenario")
+rm -rf "$ROOT/recovery"; rm -f "$ROOT/toggles" "$ROOT/probes" "$ROOT/recovery-result"
+recovery_boot() { echo fixture; }
+recovery_setting() {
+    case "$1" in mobile_data) if [ -f "$ROOT/off" ]; then echo 0; else echo 1; fi;;
+        airplane_mode_on) echo 0;; esac
+}
+uplink() {
+    if [ "$scenario" = uplink-unknown ]; then return 29; fi
+    if [ -f "$ROOT/toggles" ] || { [ "$scenario" = route-returns ] && [ "$(recovery_now)" -ge 1015 ]; }; then
+        echo sipa_eth0; return 0
+    fi
+    return 30
+}
+recovery_flush() { [ "$scenario" != before-toggle-check ] || touch "$ROOT/unregistered"; }
+recovery_timeout() {
+    case "$*" in
+        '/system/bin/getprop gsm.sim.state')
+            case "$scenario" in
+                dual) echo LOADED,READY;;
+                unknown-sim) echo LOADED,UNKNOWN;;
+                slot-changes) if [ "$(recovery_now)" -ge 1015 ]; then echo ABSENT,LOADED; else echo LOADED,ABSENT; fi;;
+                *) echo LOADED,ABSENT;;
+            esac;;
+        '/system/bin/dumpsys telephony.registry')
+            if [ "$scenario" = dump-error ]; then cat "$ROOT/registered"; return 1; fi
+            if [ -f "$ROOT/unregistered" ]; then cat "$ROOT/voice-only"; return 0; fi
+            case "$scenario" in
+                voice-only|duplicate|truncated) cat "$ROOT/$scenario";;
+                slot-changes) cat "$ROOT/both-registered";;
+                *) cat "$ROOT/registered";;
+            esac;;
+        *'service.sh uplink') uplink;;
+        *) exit 90;;
+    esac
+}
+recovery_phone() {
+    printf '%s %s\n' "$(recovery_now)" "$1" >> "$ROOT/toggles"
+    case "$1" in disable) touch "$ROOT/off";; enable) rm "$ROOT/off";; esac
+}
+recovery_capture() {
+    [ "$rec_if" = '' ] && [ "$rec_probes" = 'probe=not-started stage=no-uplink' ] || exit 91
+    [ "$scenario" != post-budget-check ] || touch "$ROOT/unregistered"
+}
+curl() {
+    case "$*" in *'--interface if!sipa_eth0 '*--head*'https://'*) ;; *) exit 92;; esac
+    touch "$ROOT/probes"
+    if [ "$scenario" = timeout ]; then echo '192.0.2.8 000 0.02 0.0 8.0'; return 28; fi
+    echo '192.0.2.8 204 0.02 0.03 0.04'
+}
+rm -f "$ROOT/unregistered"
+if [ "$scenario" = budget ]; then
+    mkdir "$ROOT/recovery"; echo 'fixture 999 0 998 997 996 0' > "$ROOT/recovery/state"
+fi
+recovery_tick
+case "$scenario" in
+    success|timeout) [ "$(cat "$ROOT/toggles")" = "$(printf '1015 disable\n1019 enable')" ] && [ -f "$ROOT/probes" ];;
+    route-returns) [ ! -f "$ROOT/toggles" ] && [ -f "$ROOT/probes" ];;
+    *) [ ! -f "$ROOT/toggles" ] && [ ! -f "$ROOT/probes" ];;
+esac
+""")
+                log = (self.root / 'recovery/events.log').read_text()
+                self.assertNotIn('fixture-private-value', log)
+                if scenario in ('success', 'timeout'):
+                    self.assertIn('failed=1 probe=not-started stage=no-uplink', log)
+                    self.assertIn('failed=2 probe=not-started stage=no-uplink', log)
+                    expected = 'post-healthy' if scenario == 'success' else 'post-failed'
+                    self.assertIn(f'attempt={expected}', log)
+
     def test_diagnostics_are_bounded_private_and_low_space_does_not_gate_recovery(self):
         self.run_shell("""
 umask 077
@@ -482,7 +581,7 @@ class RecoveryDeploymentTest(unittest.TestCase):
                 base_hashes = host.recovery_sha(before)
                 binaries = {"mihomo": b"proxy", "tailscaled": b"daemon",
                             "tailscale": b'#!/bin/sh\necho \'{"BackendState":"Running"}\'\n'}
-                baseline = {"autostart": True, "source_oid": "b"*40, "transparent": False,
+                baseline = {"autostart": True, "serial": device.serial, "source_oid": "b"*40, "transparent": False,
                             "service_sha256": base_hashes["service.sh"], "sha256": host.recovery_sha(binaries),
                             "scripts_sha256": {**base_hashes, **host.recovery_sha({"network.sh": b"network"})}}
                 stable = {"config.json": b"opaque-config", "runtime.json": b"opaque-runtime",
@@ -504,6 +603,12 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     return 0
                 with patch.object(host, "check", side_effect=healthy):
                     self.assertEqual(host.recovery_check(args, device), 10)
+                    migrated = Device("192.0.2.2:5555")
+                    changed = SimpleNamespace(**{**vars(args), "serial": migrated.serial})
+                    with patch.object(migrated, "service", return_value=SimpleNamespace(returncode=0)):
+                        with self.assertRaisesRegex(host.OperationError, "recorded ADB endpoint"):
+                            host.recovery_install(changed, migrated)
+                    self.assertFalse((Path(args.state_dir) / "recovery.json").exists())
                     marker = root / "recovery.enabled"
                     for content in (b"", b"{broken"):
                         marker.write_bytes(content)
@@ -519,6 +624,9 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     self.assertEqual(host.recovery_check(args, device), 10)
                     backup = Path(args.state_dir) / "recovery.json"
                     original_backup = backup.read_bytes()
+                    with patch.object(migrated, "shell", side_effect=AssertionError("address drift reached ADB")):
+                        with self.assertRaisesRegex(host.OperationError, "different device or source"):
+                            host.recovery_remove(changed, migrated)
                     # Simulate termination after the helper and one script moved, before enablement.
                     for name in ("service.sh", "recovery.sh"):
                         (root / name).write_bytes(sources[name])

@@ -368,7 +368,7 @@ exit 1
         for fault in ("none", "down", "no-ipv4", "linkdown", "ambiguous", "query"):
             with self.subTest(fault=fault):
                 (self.root / "routes").write_text("")
-                (self.root / "addresses").write_text("")
+                (self.root / "addresses").write_text("1: lo: <LOOPBACK,UP> mtu 65536\n")
                 if fault != "none":
                     self.link("sipa_eth0", up=fault != "down", ipv4=fault != "no-ipv4")
                 if fault == "linkdown":
@@ -378,7 +378,8 @@ exit 1
                     self.link("sipa_eth8")
                 if fault == "query":
                     (self.root / "ip-fails").touch()
-                self.assertNotEqual(self.run_service("uplink").returncode, 0)
+                self.assertEqual(self.run_service("uplink").returncode,
+                                 29 if fault in ("ambiguous", "query") else 30)
                 result = self.run_service("start")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "active").exists())
@@ -497,6 +498,18 @@ fi
             service.write_text(f'echo "$1" >> "{root}/actions"\nexit 29\n')
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 1)
             self.assertEqual((root / "actions").read_text().splitlines(), ["uplink"] * 180)
+
+    def test_boot_lan_gate_accepts_migrated_private_subnet_and_rejects_invalid_addresses(self):
+        script = (MODULE.parent / "boot.sh").read_text().split("\ncount=0", 1)[0]
+        script = script.replace("/system/bin/ip -4 addr show dev br0", 'printf "%s\\n" "$1"')
+        script += '\nlan_ready "$1"'
+        for cidr, expected in (("192.168.0.1/24", 0), ("192.168.86.1/24", 0), ("172.31.80.1/20", 0),
+                               ("10.5.0.1/16", 0), ("", 1), ("203.0.113.1/24", 1),
+                               ("169.254.0.1/16", 1), ("192.168.86.0/24", 1), ("192.168.86.255/24", 1),
+                               ("192.168.86.1/32", 1), ("192.168.86.1/15", 1), ("10.256.0.1/16", 1)):
+            with self.subTest(cidr=cidr):
+                address = f"    inet {cidr} scope global br0" if cidr else "3: br0: <UP>"
+                self.assertEqual(subprocess.run(["sh", "-c", script, "--", address]).returncode, expected)
 
     def test_apply_restore_reapply_real_shell(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1135,7 +1148,7 @@ kill() { echo "$*" >> signals; return 1; }
         pins={n:host.digest(self.root/n) for n in ('mihomo','tailscale','tailscaled')}
         (source/'artifacts.json').write_text(json.dumps({'sha256':pins}))
         self.boot.write_bytes((self.root/'boot.sh').read_bytes())
-        baseline={'source_oid':'b'*40,'sha256':pins,'config_sha256':host.digest(self.root/'config.json'),
+        baseline={'serial':'fake','source_oid':'b'*40,'sha256':pins,'config_sha256':host.digest(self.root/'config.json'),
                   'service_sha256':host.digest(self.root/'service.sh'),
                   'scripts_sha256':{n:host.digest(self.root/n) for n in ('network.sh','boot.sh')},
                   'transparent':False,'autostart':True}

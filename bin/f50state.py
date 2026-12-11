@@ -21,7 +21,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from f50pro import __version__  # noqa: E402
 from f50pro.format import format_bytes, format_rate  # noqa: E402
-from f50pro.net import Nic, find_nic, gateway_of, interface_ip  # noqa: E402
 from f50pro.state import collect  # noqa: E402
 
 
@@ -78,12 +77,7 @@ def render(state):
 
 
 def _client_for(args):
-    if args.iface:
-        nic = Nic(name=args.iface, hardware_port=args.iface,
-                  ip=interface_ip(args.iface), gateway=gateway_of(args.iface))
-    else:
-        nic = find_nic()
-    return collect(base_url=args.host, nic=nic, timeout=args.timeout)
+    return collect(base_url=args.host, interface=args.iface, timeout=args.timeout)
 
 
 def main(argv=None):

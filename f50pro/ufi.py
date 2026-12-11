@@ -5,11 +5,18 @@
 '''
 from __future__ import annotations
 
+import http.client
 import json
+import socket
+import sys
+import urllib.parse
 import urllib.request
 from typing import Dict, Iterable, List
 
+from .net import Nic, management_url
+
 DEFAULT_TIMEOUT = 6.0
+_IP_BOUND_IF = 25  # Darwin <netinet/in.h>
 
 # 一期只读字段。network_information 必须放进同一请求：F50 固件会把直接请求的
 # nr_rsrp / nr_rsrq / Nr_snr 清零，只有随整包 dump 才会平铺出真实值。
@@ -30,6 +37,47 @@ ALL_CMDS: List[str] = [
 
 class UfiError(RuntimeError):
     '''设备管理接口不可用或返回异常。'''
+
+
+def usb_opener(nic: Nic) -> urllib.request.OpenerDirector:
+    '''为当轮已核验的 F50 USB 网关打开直连 HTTP 管理请求。'''
+    if management_url(nic) is None:
+        raise UfiError('F50 USB 管理地址未核验')
+
+    def same_endpoint(url):
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme == 'http' and parts.netloc in (nic.gateway, nic.gateway + ':80')
+
+    class USBConnection(http.client.HTTPConnection):
+        def connect(self):
+            if sys.platform != 'darwin' or socket.if_nametoindex(nic.name) != nic.index:
+                raise OSError('F50 USB 接口已失效')
+            # Never resolve the destination or let an unbound socket connect first.
+            self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                self.sock.settimeout(self.timeout)
+                self.sock.setsockopt(socket.IPPROTO_IP, _IP_BOUND_IF, nic.index)
+                self.sock.bind((nic.ip, 0))
+                self.sock.connect((nic.gateway, 80))
+            except BaseException:
+                self.close()
+                raise
+
+    class USBHTTPHandler(urllib.request.HTTPHandler):
+        def default_open(self, request):
+            if not same_endpoint(request.full_url) or request.has_proxy():
+                raise UfiError('F50 USB 请求超出已核验的 HTTP 端点')
+
+        def http_open(self, request):
+            return self.do_open(USBConnection, request)
+
+    class USBRedirectHandler(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, request, fp, code, msg, headers, newurl):
+            if same_endpoint(newurl):
+                return super().redirect_request(request, fp, code, msg, headers, newurl)
+            return None
+
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), USBHTTPHandler(), USBRedirectHandler())
 
 
 class UfiClient:
