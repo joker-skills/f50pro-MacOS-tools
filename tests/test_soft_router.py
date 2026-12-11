@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import subprocess
 from pathlib import Path
 import tempfile
@@ -358,6 +359,10 @@ exit 1
                 self.link(interface)
                 with (self.root / "routes").open("a") as stream:
                     stream.write(f"default via 10.0.0.1 dev {interface} table extra\n")
+                    stream.write("local 127.0.0.1 dev lo table local proto kernel scope host\n")
+                if interface == "sipa_eth8":
+                    routes = self.root / "routes"
+                    routes.write_text(routes.read_text().replace("default ", "unicast 0.0.0.0/0 "))
                 before = {p.name: p.read_bytes() for p in self.root.iterdir()}
                 result = self.run_service("uplink")
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -365,12 +370,14 @@ exit 1
                 self.assertEqual(before, {p.name: p.read_bytes() for p in self.root.iterdir()})
 
     def test_no_candidate_down_missing_address_linkdown_and_ambiguity(self):
-        for fault in ("none", "down", "no-ipv4", "linkdown", "ambiguous", "query"):
+        for fault in ("none", "down", "no-ipv4", "linkdown", "ambiguous", "unparseable", "query"):
             with self.subTest(fault=fault):
                 (self.root / "routes").write_text("")
-                (self.root / "addresses").write_text("")
-                if fault != "none":
+                (self.root / "addresses").write_text("1: lo: <LOOPBACK,UP> mtu 65536\n")
+                if fault not in ("none", "unparseable"):
                     self.link("sipa_eth0", up=fault != "down", ipv4=fault != "no-ipv4")
+                if fault == "unparseable":
+                    (self.root / "routes").write_text("route output unavailable\n")
                 if fault == "linkdown":
                     routes = self.root / "routes"
                     routes.write_text(routes.read_text().rstrip() + " linkdown\n")
@@ -378,12 +385,40 @@ exit 1
                     self.link("sipa_eth8")
                 if fault == "query":
                     (self.root / "ip-fails").touch()
-                self.assertNotEqual(self.run_service("uplink").returncode, 0)
+                self.assertEqual(self.run_service("uplink").returncode,
+                                 29 if fault in ("no-ipv4", "ambiguous", "unparseable", "query") else 30)
                 result = self.run_service("start")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse((self.root / "active").exists())
                 self.assertFalse((self.root / "preflight").exists())
                 self.assertFalse((self.root / "runtime.tmp").exists())
+
+    def test_incomplete_address_header_prevents_cellular_redial(self):
+        self.link("sipa_eth0")
+        (self.root / "addresses").write_text(
+            "5: sipa_eth0:\n    inet 192.0.2.14/24 scope global sipa_eth0\n")
+        (self.root / "recovery.enabled").touch()
+        (self.root / "active").touch()
+        (self.root / "service.sh").write_text(self.script)
+        result = subprocess.run(["sh", "-eu", "-c", """
+. "$1"
+ROOT=$2
+uplink() { sh "$ROOT/service.sh" uplink; }
+recovery_setting() { case "$1" in mobile_data) echo 1;; airplane_mode_on) echo 0;; esac; }
+recovery_boot() { echo fixture; }
+recovery_now() { echo 1000; }
+recovery_registered_slot() { echo 0; }
+curl() { touch "$ROOT/probed"; return 45; }
+recovery_capture() { :; }
+recovery_redial() { touch "$ROOT/redial"; return 2; }
+sleep() { :; }
+recovery_tick
+""", "--", str(MODULE.with_name("recovery.sh")), str(self.root)], capture_output=True, timeout=5)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.root / "redial").exists())
+        self.assertFalse((self.root / "probed").exists())
+        self.assertIn("skipped=uplink-unknown", (self.root / "recovery/events.log").read_text())
+        self.assertEqual(self.run_service("uplink").returncode, 29)
 
     def test_render_preflights_runtime_preserves_template_policy_and_unicode(self):
         self.link("sipa_eth0")
@@ -459,6 +494,7 @@ class LifecycleTest(unittest.TestCase):
                 "ROOT=/data/adb/f50-soft-router", f"ROOT={root}")
             script = script.replace("/system/bin/", str(root) + "/")
             script = script.replace("/data/adb/magisk/busybox ash", "sh")
+            script = script.replace("/data/adb/magisk/busybox awk", "/usr/bin/awk")
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 1)
             self.assertFalse((root / "actions").exists())
@@ -490,6 +526,7 @@ fi
                 "ROOT=/data/adb/f50-soft-router", f"ROOT={root}")
             script = script.replace("/system/bin/", str(root) + "/")
             script = script.replace("/data/adb/magisk/busybox ash", "sh")
+            script = script.replace("/data/adb/magisk/busybox awk", "/usr/bin/awk")
             env = {**os.environ, "PATH": str(root) + os.pathsep + os.environ["PATH"]}
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 0)
             self.assertEqual((root / "actions").read_text(), "uplink\nuplink\nboot\n")
@@ -497,6 +534,26 @@ fi
             service.write_text(f'echo "$1" >> "{root}/actions"\nexit 29\n')
             self.assertEqual(subprocess.run(["sh", "-c", script], env=env).returncode, 1)
             self.assertEqual((root / "actions").read_text().splitlines(), ["uplink"] * 180)
+
+    def test_boot_lan_gate_accepts_migrated_private_subnet_and_rejects_invalid_addresses(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        busybox = Path(directory.name) / "busybox"
+        busybox.write_text('#!/bin/sh\n[ "$1" = awk ] || exit 99\nshift\nexec /usr/bin/awk "$@"\n')
+        busybox.chmod(0o700)
+        script = (MODULE.parent / "boot.sh").read_text().split("\ncount=0", 1)[0]
+        script = script.replace("/system/bin/ip -4 addr show dev br0", 'printf "%s\\n" "$1"')
+        script = script.replace("/data/adb/magisk/busybox", shlex.quote(str(busybox)))
+        script += '\nlan_ready "$1"'
+        for cidr, expected in (("192.168.0.1/24", 0), ("192.168.86.1/24", 0), ("172.31.80.1/20", 0),
+                               ("10.5.0.1/16", 0), ("", 1), ("203.0.113.1/24", 1),
+                               ("169.254.0.1/16", 1), ("192.168.86.0/24", 1), ("192.168.86.255/24", 1),
+                               ("192.168.86.1/32", 1), ("192.168.86.1/15", 1), ("10.256.0.1/16", 1)):
+            with self.subTest(cidr=cidr):
+                address = f"    inet {cidr} scope global br0" if cidr else "3: br0: <UP>"
+                result = subprocess.run(["/bin/sh", "-c", script, "--", address],
+                                        env={**os.environ, "PATH": directory.name}, capture_output=True)
+                self.assertEqual(result.returncode, expected, result.stderr)
 
     def test_apply_restore_reapply_real_shell(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1135,7 +1192,7 @@ kill() { echo "$*" >> signals; return 1; }
         pins={n:host.digest(self.root/n) for n in ('mihomo','tailscale','tailscaled')}
         (source/'artifacts.json').write_text(json.dumps({'sha256':pins}))
         self.boot.write_bytes((self.root/'boot.sh').read_bytes())
-        baseline={'source_oid':'b'*40,'sha256':pins,'config_sha256':host.digest(self.root/'config.json'),
+        baseline={'serial':'fake','source_oid':'b'*40,'sha256':pins,'config_sha256':host.digest(self.root/'config.json'),
                   'service_sha256':host.digest(self.root/'service.sh'),
                   'scripts_sha256':{n:host.digest(self.root/n) for n in ('network.sh','boot.sh')},
                   'transparent':False,'autostart':True}
@@ -1286,6 +1343,7 @@ kill() { echo "$*" >> signals; return 1; }
         boot = boot.replace('/system/bin/getprop', str(self.root / 'getprop'))
         boot = boot.replace('/system/bin/ip', str(self.root / 'boot-ip'))
         boot = boot.replace('/data/adb/magisk/busybox ash', 'sh').replace('$ROOT/service.sh', '$ROOT/runner')
+        boot = boot.replace('/data/adb/magisk/busybox awk', '/usr/bin/awk')
         record = '''
 record() {
     case "$1" in mihomo) pid=91;; tailscaled) pid=92;; esac

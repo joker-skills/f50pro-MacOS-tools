@@ -18,8 +18,11 @@ python3 bin/f50state.py --json
 # 每 5 秒刷新
 python3 bin/f50state.py --watch 5
 
-# 指定管理地址或网卡（默认按硬件端口名 F50 自动发现）
-python3 bin/f50state.py --host http://192.168.0.1 --iface en13
+# 限定自动发现的 USB 网卡
+python3 bin/f50state.py --iface en13
+
+# 手动指定管理地址
+python3 bin/f50state.py --host http://192.168.0.1
 ```
 
 退出码：人读模式在线为 `0`、离线为 `2`；`--json` 模式恒为 `0`（JSON 里带 `online`）。
@@ -31,7 +34,10 @@ python3 bin/f50state.py --host http://192.168.0.1 --iface en13
   "schema": 1,
   "online": true,
   "error": null,
-  "interface": {"name": "en13", "ip": "192.168.0.100", "gateway": "192.168.0.1"},
+  "interface": {
+    "name": "en13", "ip": "192.168.86.100", "gateway": "192.168.86.1",
+    "management_url": "http://192.168.86.1"
+  },
   "device": {"hardware": "F50ProHW1.0", "firmware": "F50ProV1.0.0B25"},
   "network": {
     "type": "5G", "provider": "中国移动", "signalbar": 5,
@@ -48,8 +54,10 @@ python3 bin/f50state.py --host http://192.168.0.1 --iface en13
 }
 ```
 
-接口不可用时 `online` 为 `false`、`error` 给出原因，其余字段保持空值；
-`f50pro.state.collect()` 永不抛异常，调用方无需自己包裹异常处理。
+接口不可用时 `online` 为 `false`，`error` 给出原因，设备状态为空。
+`interface.name`、`interface.ip` 和 `interface.gateway` 保留当轮可确认的信息。自动采样成功时，
+`interface.management_url` 提供当轮核验并访问成功的 HTTP 基地址。离线、手动 `--host`
+或调用方传入客户端时，该字段为 `null`。每次采样都可能换接口或地址，集成方应使用最新一条状态。
 
 ## 字段来源
 
@@ -72,8 +80,12 @@ python3 bin/f50state.py --host http://192.168.0.1 --iface en13
 - **`network_information` 必须并入同一个 `multi_data` 请求**：该固件会把直接显式请求的
   `nr_rsrp` / `nr_rsrq` / `Nr_snr` 清零，只有随整包 dump 返回时才是真实值。
 - 月流量用设备侧计数与账单日，不用主机侧 `netstat` 差分；这样与套餐口径一致。
-- 网卡与网关从 `networksetup -listallhardwareports` 与 `ipconfig getoption <iface> router`
-  发现，不硬编码接口名。
+- 每轮（含 `--watch` 唤醒后的首轮）从 macOS 硬件端口发现唯一的 F50 USB 网卡。网卡当前 IPv4
+  和掩码须与有效 DHCP 租约一致，且网关须经该接口直达。`--iface` 同样经过这些检查。
+- 自动访问使用 Darwin `IP_BOUND_IF` 和该 USB 网卡的 IPv4 源地址，仅连接已核验网关的
+  TCP 80 端口。USB 断开、租约失效或选口含糊时跳过请求。自动访问忽略系统代理，并拒绝跨端点重定向。
+  库调用方需要自动读取管理页时，可逐次用 `find_nic()` 获取网卡，再通过
+  `f50pro.ufi.usb_opener(nic)` 打开同一端点。`--host` 使用手动指定的 URL。
 
 ## 测试
 

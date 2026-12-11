@@ -18,8 +18,10 @@ recovery_timeout() {
         limit=$((limit - kill))
         [ "$limit" -le 5 ] || limit=5
     fi
-    # Status 3 means the deadline prevented starting the command.
-    "${BB:-/data/adb/magisk/busybox}" timeout -k "$kill" "$limit" "$@" || return 1
+    # 3 is reserved for the deadline, 30 for a successful scan with no usable uplink.
+    local status=0
+    "${BB:-/data/adb/magisk/busybox}" timeout -k "$kill" "$limit" "$@" || status=$?
+    case "$status" in 0|30) return "$status";; *) return 1;; esac
 }
 recovery_setting() { recovery_timeout /system/bin/settings get global "$1" 2>/dev/null; }
 recovery_phone() { recovery_timeout /system/bin/cmd phone data "$1" >/dev/null 2>&1; }
@@ -28,6 +30,8 @@ recovery_flush() {
 }
 
 recovery_allowed() {
+    local status=0
+    rec_if=
     rec_reason=settings-unknown
     rec_data=$(recovery_setting mobile_data) || {
         [ "$?" != 3 ] || return 3
@@ -46,21 +50,82 @@ recovery_allowed() {
         1:0) ;;
         *) return 1;;
     esac
-    rec_reason=no-cellular-uplink
+    rec_reason=no-curl
+    command -v curl >/dev/null || return 1
     if [ -n "${rec_deadline:-}" ]; then
         # The service's read-only uplink action runs before the lifecycle lock.
-        rec_if=$(recovery_timeout "${BB:-/data/adb/magisk/busybox}" ash "$ROOT/service.sh" uplink 2>/dev/null) || return 1
+        rec_if=$(recovery_timeout "${BB:-/data/adb/magisk/busybox}" ash "$ROOT/service.sh" uplink 2>/dev/null) || status=$?
     else
-        rec_if=$(uplink 2>/dev/null) || return 1
+        rec_if=$(uplink 2>/dev/null) || status=$?
     fi
-    rec_reason=no-curl
-    command -v curl >/dev/null
+    case "$status" in
+        0) rec_reason=; return 0;;
+        30) rec_reason=no-cellular-uplink; return 30;;
+        3) return 3;;
+        *) rec_reason=uplink-unknown; return 1;;
+    esac
+}
+
+recovery_registered_slot() {
+    local sim slot registry
+    sim=$(recovery_timeout /system/bin/getprop gsm.sim.state 2>/dev/null) || return 1
+    case "$sim" in
+        LOADED,ABSENT|READY,ABSENT) slot=0;;
+        ABSENT,LOADED|ABSENT,READY) slot=1;;
+        *) return 1;;
+    esac
+    registry=$(recovery_timeout /system/bin/dumpsys telephony.registry 2>/dev/null) || return 1
+    # Read only the current ServiceState for the ready slot. Never retain the dump.
+    printf '%s\n' "$registry" | awk -v slot="$slot" '
+        { match($0, /^[[:space:]]*/); depth=RLENGTH }
+        /^[[:space:]]*last known state:[[:space:]]*$/ {
+            if (current) exit 1
+            current=1; current_depth=depth; next
+        }
+        !current || !NF { next }
+        depth <= current_depth && /^[[:space:]]*(local logs:|registrations:)/ { complete=1; exit }
+        depth <= current_depth { exit 1 }
+        !section_depth { section_depth=depth }
+        depth <= section_depth { phone=""; field_depth=0 }
+        /^[[:space:]]*Phone Id([[:space:]]|=|:|$)/ {
+            if (depth != section_depth || $0 !~ /^[[:space:]]*Phone Id=[01][[:space:]]*$/) exit 1
+            phone=$0; sub(/^.*=/, "", phone); sub(/[[:space:]]+$/, "", phone)
+            if (phone in seen) exit 1
+            seen[phone]=1
+            next
+        }
+        phone == "" { next }
+        !field_depth { field_depth=depth }
+        /^[[:space:]]*mServiceState=/ && depth == field_depth && phone == slot {
+            if (++states != 1) exit 1
+            registered=($0 ~ /mServiceState=\{mVoiceRegState=[0-9]+(\([A-Z_]+\))?,[[:space:]]*mDataRegState=0(\(IN_SERVICE\))?[,}]/ &&
+                        $0 ~ /\}[[:space:]]*$/ && gsub(/\{/, "&") == gsub(/\}/, "&") &&
+                        gsub(/mDataRegState=/, "&") == 1)
+        }
+        END { if (!(complete && states == 1 && registered)) exit 1 }' || return 1
+    [ "$(recovery_timeout /system/bin/getprop gsm.sim.state 2>/dev/null)" = "$sim" ] || return 1
+    printf '%s\n' "$slot"
+}
+
+recovery_registration() {
+    rec_slot=$(recovery_registered_slot) || {
+        rec_reason=sim-or-packet-registration-unconfirmed
+        return 1
+    }
+}
+
+recovery_confirm() {
+    local status=0
+    # Read settings and uplink again after telephony, immediately before proceeding.
+    recovery_registration && [ "$rec_slot" = "${rec_expected_slot:-}" ] || return 1
+    recovery_allowed || status=$?
+    [ "$status" = 30 ]
 }
 
 # HEAD gets the TLS and HTTP result without transferring or retaining a body.
 # -q suppresses curlrc; if! forbids fallback to resolving the interface name.
 recovery_probe() {
-    local limit
+    local limit phase
     rec_probes=
     rec_invalid=0
     for rec_host in www.baidu.com www.qq.com www.jd.com; do
@@ -80,7 +145,18 @@ recovery_probe() {
         # Curl write-out contains only numeric transport fields, with an optional IPv4 address.
         case "$rec_metrics" in ''|*[!0-9.\ ]*) rec_metrics='unavailable';; esac
         [ "${#rec_metrics}" -le 100 ] || rec_metrics='unavailable'
-        rec_probes="${rec_probes}${rec_probes:+; }$rec_host rc=$rec_rc ip/http/connect/tls/total=$rec_metrics"
+        case "$rec_rc" in
+            0) phase=http;;
+            5|6) phase=dns;;
+            7) phase=connect;;
+            35|51|60) phase=tls;;
+            28) phase=$(printf '%s\n' "$rec_metrics" | awk '
+                NF >= 4 && $(NF-1)+0 > 0 { print "http"; next }
+                NF >= 4 && $(NF-2)+0 > 0 { print "tls"; next }
+                { print "dns-or-connect" }');;
+            *) phase=probe-error;;
+        esac
+        rec_probes="${rec_probes}${rec_probes:+; }$rec_host rc=$rec_rc stage=$phase ip/http/connect/tls/total=$rec_metrics"
         if [ "$rec_rc" = 0 ] && printf '%s\n' "$rec_metrics" | awk 'NF >= 4 && $(NF-3) ~ /^[1-5][0-9][0-9]$/ {ok=1} END {exit !ok}'; then
             return 0
         fi
@@ -111,8 +187,15 @@ recovery_capture() {
     (
         printf '%s boot=%s uptime=%s interface=%s mobile_data=%s airplane_mode=%s\n%s\n' \
             "$(date -u +%FT%TZ)" "$rec_boot" "$rec_now" "$rec_if" "$rec_data" "$rec_air" "$rec_probes"
-        /system/bin/ip -4 addr show dev "$rec_if" | awk '$1=="inet" {print "address", $2}'
-        /system/bin/ip -4 route show table all dev "$rec_if"
+        awk -F ':' '
+            { sub(/^[[:space:]]+/, "", $1) }
+            $1 ~ /^sipa_eth[0-9]+$/ && NF == 2 {
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", $2)
+                if (split($2, n, /[[:space:]]+/) != 16) next
+                for (i=1; i<=16; i++) if (n[i] !~ /^[0-9]+$/) next
+                print "interface=" $1, "rx_bytes=" n[1], "rx_packets=" n[2],
+                    "tx_bytes=" n[9], "tx_packets=" n[10]
+            }' /proc/net/dev
         for name in mihomo tailscaled; do
             if read -r p start 2>/dev/null < "$ROOT/$name.pid"; then
                 case "$p:$start" in *[!0-9:]*) ;; *) printf '%s pid/start=%s/%s\n' "$name" "$p" "$start";; esac
@@ -157,7 +240,7 @@ recovery_redial() (
     trap 'rm -f "$rec_dir/pending"' EXIT
     trap 'exit 1' HUP INT TERM
     # Make the budget and rescue marker durable before touching the radio.
-    recovery_flush && recovery_allowed || exit 2
+    recovery_flush && recovery_confirm || exit 2
     trap 'if [ -e "$rec_dir/pending" ]; then recovery_rescue || :; fi' EXIT
     recovery_phone disable || exit 1
     sleep 4
@@ -179,10 +262,12 @@ recovery_post() {
                 3) break;;
                 *) return 0;;
             esac
-        elif [ "$?" = 3 ]; then
-            break
-        elif [ "$rec_reason" != no-cellular-uplink ]; then
-            return 0
+        else
+            case "$?" in
+                30) [ "$saw_failure" != 0 ] || rec_probes='probe=not-started stage=no-uplink';;
+                3) break;;
+                *) return 0;;
+            esac
         fi
         rec_wait=$(recovery_remaining) || break
         [ "$rec_wait" -le 3 ] || rec_wait=3
@@ -243,24 +328,40 @@ recovery_tick() (
     rec_probes=
     recovery_save || exit 20
     for round in 1 2; do
-        if [ "$rec_now" -lt 60 ] || ! recovery_allowed; then
-            recovery_log "skipped=$rec_reason mobile_data=${rec_data:-unknown} airplane_mode=${rec_air:-unknown}" || :
+        status=0
+        { [ "$rec_now" -ge 60 ] && recovery_allowed; } || status=$?
+        case "$status" in
+            0)
+                result=0
+                recovery_probe || result=$?
+                case "$result" in
+                    0) recovery_log "healthy $rec_probes" || :;;
+                    1) recovery_log "probe-failed $rec_probes" || :;;
+                    *) recovery_log "probe-unavailable $rec_probes" || :;;
+                esac
+                exit 0;;
+            30)
+                rec_probes='probe=not-started stage=no-uplink'
+                recovery_log "failed=$round $rec_probes" || :;;
+            *)
+                recovery_log "skipped=$rec_reason mobile_data=${rec_data:-unknown} airplane_mode=${rec_air:-unknown}" || :
+                exit 0;;
+        esac
+        if ! recovery_registration; then
+            recovery_log "skipped=$rec_reason" || :
             exit 0
         fi
-        result=0
-        recovery_probe || result=$?
-        case "$result" in
-            0) recovery_log "healthy $rec_probes" || :; exit 0;;
-            1) recovery_log "failed=$round $rec_probes" || :;;
-            *) recovery_log "probe-unavailable $rec_probes" || :; exit 0;;
-        esac
         if [ "$round" = 1 ]; then
+            rec_expected_slot=$rec_slot
             if [ "$rec_now" -lt "$hold" ] ||
                 { [ "$a1" -ne 0 ] && [ "$((rec_now - a1))" -lt 600 ]; } ||
                 { [ "$a3" -ne 0 ] && [ "$((rec_now - a3))" -lt 3600 ]; }; then
                 exit 0
             fi
             sleep 15
+        elif [ "$rec_slot" != "$rec_expected_slot" ]; then
+            recovery_log 'skipped=observation-changed' || :
+            exit 0
         fi
     done
 
@@ -272,7 +373,7 @@ recovery_tick() (
             [ "$attempt_now" -ge "$rec_now" ] || exit 20
         rec_now=$attempt_now
         [ "$a3" -eq 0 ] || [ "$((rec_now - a3))" -ge 3600 ] || exit 0
-        [ ! -e "$rec_dir/pending" ] && recovery_allowed || exit 0
+        [ ! -e "$rec_dir/pending" ] && recovery_confirm || exit 0
         a3=$a2 a2=$a1 a1=$rec_now
         recovery_save || exit 20 # Spend the budget even if the attempt fails or is interrupted.
         rec_probes=

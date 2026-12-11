@@ -2,22 +2,54 @@
 set -eu
 ROOT=/data/adb/f50-soft-router
 uplink() {
+    local routes addresses
     routes=$(/system/bin/ip -4 route show table all) || return 29
     addresses=$(/system/bin/ip -4 addr show) || return 29
+    # 30 confirms no usable uplink. Read failures and ambiguous output stay at 29.
     printf '%s\n' "$routes" '--F50-ADDRESSES--' "$addresses" | awk '
+        function ipv4_prefix(value, parts, octet, n, i) {
+            n=split(value, parts, "/")
+            if (n > 2 || (n == 2 && (parts[2] !~ /^[0-9]+$/ || parts[2] > 32)) ||
+                split(parts[1], octet, ".") != 4) return 0
+            for (i=1; i<=4; i++) if (octet[i] !~ /^[0-9]+$/ || octet[i] > 255) return 0
+            return 1
+        }
         $0 == "--F50-ADDRESSES--" { addresses=1; next }
-        !addresses && $1 == "default" && $0 !~ /linkdown/ {
-            for (i=1; i<NF; i++)
-                if ($i == "dev" && $(i+1) ~ /^sipa_eth[0-9]+$/) route[$(i+1)]=1
+        !addresses && NF {
+            dest=($1 ~ /^(unicast|local|broadcast|multicast|anycast|blackhole|unreachable|prohibit|throw|nat|xresolve)$/ ? 2 : 1)
+            is_default=($dest == "default" || $dest == "0.0.0.0/0")
+            if (!is_default && !ipv4_prefix($dest)) { unknown=1; next }
+            if (!is_default || (dest == 2 && $1 != "unicast") ||
+                $0 ~ /(^|[[:space:]])linkdown([[:space:]]|$)/) next
+            hasdev=0
+            for (i=dest+1; i<NF; i++) if ($i == "dev") {
+                hasdev=1
+                if ($(i+1) ~ /^sipa_eth[0-9]+$/) route[$(i+1)]=1
+            }
+            if (!hasdev) unknown=1
         }
         addresses && /^[0-9]+:/ {
             dev=$2; sub(/:.*/, "", dev); sub(/@.*/, "", dev)
-            up=($0 ~ /<([^>]*,)?UP(,|>)/)
+            if (dev == "" || $2 !~ /:$/ || $3 !~ /^<([[:alnum:]_-]+(,[[:alnum:]_-]+)*)?>$/ ||
+                $4 != "mtu" || $5 !~ /^[0-9]+$/ || (dev in link)) {
+                unknown=1; dev=""; next
+            }
+            links++
+            link[dev]=($3 ~ /[<,]UP[,>]/)
+            next
         }
-        addresses && up && $1 == "inet" && $2 !~ /^0\.0\.0\.0\// { ipv4[dev]=1 }
+        addresses && dev ~ /^sipa_eth[0-9]+$/ && link[dev] && $1 == "inet" && / scope global( |$)/ {
+            if ($2 !~ /\// || !ipv4_prefix($2)) { unknown=1; next }
+            if ($2 !~ /^0\.0\.0\.0\//) ipv4[dev]=1
+        }
         END {
-            for (dev in route) if (ipv4[dev]) { selected=dev; count++ }
-            if (count != 1) exit 29
+            for (dev in route) {
+                # An UP header alone cannot distinguish no address from a short read.
+                if (!(dev in link) || (link[dev] && !ipv4[dev])) unknown=1
+                if (ipv4[dev]) { selected=dev; count++ }
+            }
+            if (!links || unknown || count > 1) exit 29
+            if (count == 0) exit 30
             print selected
         }'
 }
