@@ -601,6 +601,7 @@ def recovery_transaction(device, paths, saved, files, install=False):
             '/data/adb/magisk/busybox flock -n 8 || exit 28\n'
             '[ ! -e hsr.enabled ] && [ ! -L hsr.enabled ] || exit 20\n'
             '[ ! -e recovery/pending ] && [ ! -L recovery/pending ] || exit 20\n'
+            '[ ! -e recovery/network-refresh.pending ] && [ ! -L recovery/network-refresh.pending ] || exit 20\n'
         )
         preflight = ""
     targets = []

@@ -568,6 +568,13 @@ class RecoveryDeploymentTest(unittest.TestCase):
                         host.recovery_remove(args, device)
                     self.assertTrue((root / "recovery.enabled").exists())
                     hsr_marker.unlink()
+                    refresh_marker = root / "recovery/network-refresh.pending"
+                    refresh_marker.write_bytes(b"boot-1\n")
+                    refresh_marker.chmod(0o600)
+                    with self.assertRaises(host.OperationError):
+                        host.recovery_remove(args, device)
+                    self.assertTrue((root / "recovery.enabled").exists())
+                    refresh_marker.unlink()
                     (root / "cron/root").write_bytes(b"later unrelated change")
                     with self.assertRaises(host.OperationError):
                         host.recovery_remove(args, device)
