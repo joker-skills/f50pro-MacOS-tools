@@ -467,6 +467,7 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     script = re.sub(r'stat -c %u:%a ([^ )]+)', r"stat -f '0:%Lp' \1", script)
                     script = script.replace("stat -c %Y cron", "stat -f %m cron")
                     script = script.replace("/data/adb/magisk/busybox flock -n 9", "fixture_lock")
+                    script = script.replace("/data/adb/magisk/busybox flock -n 8", "fixture_lock")
                     preamble = ("fixture_lock() { [ ! -e " + host.shlex.quote(str(root / "busy")) +
                                 " ]; }; export -f fixture_lock; ")
                     return subprocess.run(["bash", "-c", preamble + script], input=data, capture_output=True)
@@ -560,6 +561,20 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     with self.assertRaises(host.OperationError):
                         host.recovery_remove(args, device)
                     pending.unlink()
+                    hsr_marker = root / "hsr.enabled"
+                    hsr_marker.write_bytes(b"prev_nettypes=11000101001110000100\n")
+                    hsr_marker.chmod(0o600)
+                    with self.assertRaises(host.OperationError):
+                        host.recovery_remove(args, device)
+                    self.assertTrue((root / "recovery.enabled").exists())
+                    hsr_marker.unlink()
+                    refresh_marker = root / "recovery/network-refresh.pending"
+                    refresh_marker.write_bytes(b"boot-1\n")
+                    refresh_marker.chmod(0o600)
+                    with self.assertRaises(host.OperationError):
+                        host.recovery_remove(args, device)
+                    self.assertTrue((root / "recovery.enabled").exists())
+                    refresh_marker.unlink()
                     (root / "cron/root").write_bytes(b"later unrelated change")
                     with self.assertRaises(host.OperationError):
                         host.recovery_remove(args, device)
@@ -575,3 +590,326 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     (root / "updates.pending").unlink()
                     self.assertEqual(host.recovery_install(args, device), 0)
                     self.assertEqual(backup.read_bytes(), original_backup)
+
+
+class HsrAdaptiveRecoveryTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for name in ("recovery.enabled", "active"):
+            (self.root / name).touch()
+
+    def run_shell(self, script):
+        helper = MODULE.with_name("recovery.sh")
+        result = subprocess.run(["sh", "-eu", "-c", '. "$2"\n' + script, "--",
+                                 str(self.root), str(helper)], env={**os.environ, "ROOT": str(self.root)},
+                                text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+        return result.stdout
+
+    clock = """
+at() { printf '%s\n' "$1" > "$ROOT/clock"; }
+recovery_now() { cat "$ROOT/clock"; }
+sleep() { at "$(($(recovery_now) + $1))"; }
+at 1000
+"""
+
+    def test_manual_hsr_adapts_rounds_wait_cooldown_and_probe_timeouts(self):
+        (self.root / "hsr.enabled").write_text("prev_nettypes=11000101001110000100\nprev_cc=cubic\nprev_ssai=1\n")
+        self.run_shell(self.clock + """
+recovery_boot() { echo hsr-boot; }
+recovery_allowed() { return 0; }
+recovery_capture() { echo "capture $(recovery_now)" >> "$ROOT/actions"; }
+recovery_redial() { echo "redial $(recovery_now)" >> "$ROOT/actions"; }
+recovery_probe() {
+    echo "probe $(recovery_now) ${rec_probe_connect}/${rec_probe_max}" >> "$ROOT/actions"
+    [ "$(grep -c '^redial' "$ROOT/actions" || :)" -ge 1 ]
+}
+touch "$ROOT/actions"
+recovery_tick
+# Cooldown in HSR mode is 1200s: at 1060+1199=2259 should NOT redial (stops after round 1).
+at 2259
+recovery_probe() {
+    echo "probe $(recovery_now) ${rec_probe_connect}/${rec_probe_max}" >> "$ROOT/actions"
+    return 1
+}
+recovery_tick
+# At 1060+1200=2260 cooldown expires -> 3 rounds (2260, 2290, 2320) -> redial.
+at 2260
+recovery_probe() {
+    echo "probe $(recovery_now) ${rec_probe_connect}/${rec_probe_max}" >> "$ROOT/actions"
+    [ "$(grep -c '^redial' "$ROOT/actions" || :)" -ge 2 ]
+}
+recovery_tick
+""")
+        self.assertEqual((self.root / "actions").read_text().splitlines(), [
+            "probe 1000 7/10", "probe 1030 7/10", "probe 1060 7/10",
+            "capture 1060", "redial 1060", "probe 1060 7/10",
+            "probe 2259 7/10",
+            "probe 2260 7/10", "probe 2290 7/10", "probe 2320 7/10",
+            "capture 2320", "redial 2320", "probe 2320 7/10",
+        ])
+        log = (self.root / "recovery/events.log").read_text()
+        self.assertIn("failed=3 mode=hsr", log)
+        self.assertIn("attempt=post-healthy mode=hsr", log)
+
+    def test_auto_hsr_triggers_from_modem_signal_or_cell_handovers_and_returns_to_normal(self):
+        self.run_shell(self.clock + """
+recovery_boot() { echo auto-boot; }
+recovery_allowed() { return 0; }
+recovery_probe() { return 0; }
+# 4 ticks across 4 distinct cells -> 3 transitions -> enters auto-hsr on 4th tick.
+cells="slot0_dl_nr_pccscc:101@507150 slot0_dl_nr_pccscc:102@507150 slot0_dl_nr_pccscc:103@507150 slot0_dl_nr_pccscc:104@507150"
+t=1000
+for c in $cells; do
+    at "$t"
+    recovery_cell_tag() { echo "$c"; }
+    recovery_tick
+    t=$((t + 60))
+done
+# Now stationary on cell 104 for 3 more ticks -> transitions drop below 3 -> returns to normal.
+for i in 1 2 3; do
+    at "$t"
+    recovery_cell_tag() { echo "slot0_dl_nr_pccscc:104@507150"; }
+    recovery_tick
+    t=$((t + 60))
+done
+# Hardware Doppler signal high_rail_state0=1 immediately activates auto-hsr even when stationary.
+at "$t"
+recovery_hsr_signal() { echo 1; }
+recovery_tick
+""")
+        modes = re.findall(r"healthy mode=(\S+)", (self.root / "recovery/events.log").read_text())
+        self.assertEqual(modes, ["normal", "normal", "normal", "hsr", "hsr", "normal", "normal", "hsr"])
+
+    def test_tunnel_out_of_service_skips_destructive_redial(self):
+        self.run_shell(self.clock + """
+recovery_boot() { echo tunnel-boot; }
+recovery_allowed() { return 0; }
+recovery_probe() { return 1; }
+recovery_radio_state() { echo out-of-service; }
+recovery_redial() { echo "unexpected" >> "$ROOT/redials"; }
+recovery_tick
+[ ! -e "$ROOT/redials" ]
+""")
+        log = (self.root / "recovery/events.log").read_text()
+        self.assertIn("skipped=no-radio-service mode=normal", log)
+        self.assertNotIn("attempt=", log)
+
+    def test_post_healthy_refreshes_transparent_network_rules(self):
+        (self.root / "mode").write_text("transparent\n")
+        (self.root / "network.sh").write_text(
+            'echo "net:$1" >> "$ROOT/net.log"\n'
+            'if [ "$1" = enable ] && [ -e "$ROOT/fail-net" ]; then exit 1; fi\n'
+        )
+        # 1) Initial refresh fails after post-healthy -> marker kept -> next healthy tick retries and clears.
+        (self.root / "fail-net").touch()
+        self.run_shell(self.clock + """
+RECOVERY_SH=/bin/sh
+recovery_boot() { echo refresh-boot; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_redial() { echo "redial" >> "$ROOT/redials"; }
+recovery_probe() { [ -f "$ROOT/redials" ]; }
+recovery_tick
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+rm -f "$ROOT/fail-net"
+at 1100
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
+""")
+        self.assertEqual((self.root / "net.log").read_text().splitlines(), [
+            "net:prepare", "net:enable",
+            "net:prepare", "net:enable", "net:check",
+        ])
+        # 2) Delayed recovery (>60s: post-failed) still refreshes on the subsequent healthy tick.
+        (self.root / "net.log").unlink()
+        (self.root / "redials").unlink()
+        self.run_shell(self.clock + """
+RECOVERY_SH=/bin/sh
+at 4000
+recovery_boot() { echo refresh-boot2; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_redial() { echo "redial" >> "$ROOT/redials"; }
+recovery_probe() { return 1; }
+recovery_tick
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+at 4200
+recovery_probe() { return 0; }
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
+""")
+        self.assertEqual((self.root / "net.log").read_text().splitlines(),
+                         ["net:prepare", "net:enable", "net:check"])
+
+    def test_fast_retry_checks_tunnel_out_of_service_before_second_redial(self):
+        self.run_shell(self.clock + """
+recovery_boot() { echo retry-tunnel; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_probe() { return 1; }
+recovery_redial() { echo "redial" >> "$ROOT/redials"; }
+recovery_radio_state() {
+    if [ -f "$ROOT/redials" ]; then echo out-of-service; else echo in-service; fi
+}
+recovery_tick
+[ "$(wc -l < "$ROOT/redials" | tr -d ' ')" = 1 ]
+""")
+        log = (self.root / "recovery/events.log").read_text()
+        self.assertIn("attempt=post-failed mode=normal", log)
+        self.assertIn("skipped=no-radio-service mode=normal", log)
+
+    def test_hsr_enable_retains_saved_state_when_set_applied_before_failing(self):
+        sysctl = self.root / "sysctl"
+        sysctl.mkdir()
+        (sysctl / "tcp_available_congestion_control").write_text("reno bbr cubic\n")
+        (sysctl / "tcp_congestion_control").write_text("cubic\n")
+        (sysctl / "tcp_slow_start_after_idle").write_text("1\n")
+        self.run_shell(f"""
+export HSR_SYSCTL_ROOT={shlex.quote(str(sysctl))}
+echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes"
+hsr_get_nettypes_raw() {{ cat "$ROOT/nettypes"; }}
+hsr_set_nettypes_mask() {{
+    if [ -e "$ROOT/fail-after-apply" ]; then
+        if [ "$1" = 01000101001110000100 ]; then
+            echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA' > "$ROOT/nettypes"
+        fi
+        return 1
+    fi
+    case "$1" in
+        11000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes";;
+        *) return 1;;
+    esac
+}}
+touch "$ROOT/fail-after-apply"
+rc=0; hsr_enable || rc=$?
+[ "$rc" = 21 ]
+# Because the device mask changed and rollback also failed, hsr.enabled MUST be retained.
+[ -f "$ROOT/hsr.enabled" ]
+grep -q '^prev_nettypes=11000101001110000100$' "$ROOT/hsr.enabled"
+rm -f "$ROOT/fail-after-apply"
+hsr_disable >/dev/null
+[ ! -e "$ROOT/hsr.enabled" ]
+[ "$(cat "$ROOT/nettypes")" = 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' ]
+""")
+
+    def test_rescue_after_failed_redial_marks_network_refresh_for_next_healthy_tick(self):
+        (self.root / "mode").write_text("transparent\n")
+        (self.root / "network.sh").write_text('echo "net:$1" >> "$ROOT/net.log"\n')
+        self.run_shell(self.clock + """
+RECOVERY_SH=/bin/sh
+recovery_boot() { echo rescue-net; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_probe() { [ -e "$ROOT/recovered" ]; }
+recovery_redial() {
+    # Simulate disable succeeded, enable failed leaving pending marker.
+    printf '%s %s\n' "$rec_boot" "$rec_now" > "$rec_dir/pending"
+    return 1
+}
+recovery_tick
+[ -f "$ROOT/recovery/pending" ]
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+# Next tick rescues pending, retains refresh marker.
+at 1100
+recovery_rescue() { rm -f "$rec_dir/pending"; return 0; }
+recovery_tick
+[ ! -e "$ROOT/recovery/pending" ]
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+# Subsequent healthy tick refreshes transparent rules and clears marker.
+at 1160
+touch "$ROOT/recovered"
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
+""")
+        self.assertEqual((self.root / "net.log").read_text().splitlines(),
+                         ["net:prepare", "net:enable", "net:check"])
+
+    def test_hsr_disable_retains_state_when_tcp_sysctl_restore_fails(self):
+        sysctl = self.root / "sysctl"
+        sysctl.mkdir()
+        (sysctl / "tcp_available_congestion_control").write_text("reno bbr cubic\n")
+        (sysctl / "tcp_congestion_control").write_text("cubic\n")
+        (sysctl / "tcp_slow_start_after_idle").write_text("1\n")
+        self.run_shell(f"""
+export HSR_SYSCTL_ROOT={shlex.quote(str(sysctl))}
+echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes"
+hsr_get_nettypes_raw() {{ cat "$ROOT/nettypes"; }}
+hsr_set_nettypes_mask() {{
+    case "$1" in
+        01000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA' > "$ROOT/nettypes";;
+        11000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes";;
+        *) return 1;;
+    esac
+}}
+hsr_enable >/dev/null
+chmod 444 "$HSR_SYSCTL_ROOT/tcp_congestion_control"
+rc=0; hsr_disable >/dev/null || rc=$?
+[ "$rc" = 21 ]
+[ -f "$ROOT/hsr.enabled" ]
+chmod 644 "$HSR_SYSCTL_ROOT/tcp_congestion_control"
+hsr_disable >/dev/null
+[ ! -e "$ROOT/hsr.enabled" ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_congestion_control")" = cubic ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_slow_start_after_idle")" = 1 ]
+""")
+
+    def test_hsr_enable_disable_idempotency_rollback_and_tcp_restore(self):
+        sysctl = self.root / "sysctl"
+        sysctl.mkdir()
+        (sysctl / "tcp_available_congestion_control").write_text("reno bbr cubic\n")
+        (sysctl / "tcp_congestion_control").write_text("cubic\n")
+        (sysctl / "tcp_slow_start_after_idle").write_text("1\n")
+        out = self.run_shell(f"""
+export HSR_SYSCTL_ROOT={shlex.quote(str(sysctl))}
+echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes"
+hsr_get_nettypes_raw() {{ cat "$ROOT/nettypes"; }}
+hsr_set_nettypes_mask() {{
+    echo "$1" >> "$ROOT/set_masks"
+    [ ! -e "$ROOT/fail-set" ] || return 1
+    case "$1" in
+        01000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA' > "$ROOT/nettypes";;
+        11000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes";;
+        *) return 1;;
+    esac
+}}
+# Rollback when set_nettypes fails on initial enable.
+touch "$ROOT/fail-set"
+rc=0; hsr_enable || rc=$?
+[ "$rc" = 21 ] && [ ! -e "$ROOT/hsr.enabled" ]
+rm -f "$ROOT/fail-set"
+# Enable twice (idempotent: must preserve original NR bitmask).
+hsr_enable > "$ROOT/s1.json"
+hsr_enable > "$ROOT/s2.json"
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_congestion_control")" = bbr ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_slow_start_after_idle")" = 0 ]
+# Disable restores exact NR mask and prior TCP sysctls.
+hsr_disable > "$ROOT/s3.json"
+[ ! -e "$ROOT/hsr.enabled" ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_congestion_control")" = cubic ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_slow_start_after_idle")" = 1 ]
+# Corrupt saved file still restores default NR mask cleanly on disable.
+printf 'prev_nettypes=corrupt\n' > "$ROOT/hsr.enabled"
+hsr_disable > "$ROOT/s4.json"
+[ ! -e "$ROOT/hsr.enabled" ]
+cat "$ROOT/s1.json"
+cat "$ROOT/s3.json"
+""")
+        lines = [json.loads(line) for line in out.strip().splitlines()]
+        self.assertTrue(lines[0]["manual"])
+        self.assertEqual(lines[0]["effective"], "hsr")
+        self.assertEqual(lines[0]["cc"], "bbr")
+        self.assertEqual(lines[0]["profile"], {"rounds": 3, "wait": 30, "cooldown": 1200})
+        self.assertFalse(lines[1]["manual"])
+        self.assertEqual(lines[1]["effective"], "normal")
+        self.assertEqual(lines[1]["cc"], "cubic")
+        self.assertEqual(lines[1]["profile"], {"rounds": 2, "wait": 15, "cooldown": 600})
+        self.assertEqual((self.root / "set_masks").read_text().splitlines(), [
+            "01000101001110000100",
+            "01000101001110000100",
+            "01000101001110000100",
+            "11000101001110000100",
+            "11000101001110000100",
+        ])
