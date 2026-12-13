@@ -114,7 +114,7 @@ class Device:
 
     def service(self, action):
         script = (HERE / "service.sh").read_text()
-        if action.startswith("updates-"):
+        if action == "check" or action.startswith("updates-"):
             script = script.replace('# UPDATE_FUNCTIONS', (HERE / "updates.sh").read_text())
         return self.shell(f"/data/adb/magisk/busybox ash -c {shlex.quote(script)} -- {shlex.quote(action)}")
 
