@@ -147,7 +147,36 @@ recovery_refresh_network() {
     [ -f "$ROOT/mode" ] && [ "$(cat "$ROOT/mode" 2>/dev/null)" = transparent ] || return 0
     [ -f "$ROOT/network.sh" ] && [ ! -L "$ROOT/network.sh" ] || return 0
     "${RECOVERY_SH:-/system/bin/sh}" "$ROOT/network.sh" prepare >/dev/null 2>&1 &&
-        "${RECOVERY_SH:-/system/bin/sh}" "$ROOT/network.sh" enable >/dev/null 2>&1
+        "${RECOVERY_SH:-/system/bin/sh}" "$ROOT/network.sh" enable >/dev/null 2>&1 &&
+        "${RECOVERY_SH:-/system/bin/sh}" "$ROOT/network.sh" check >/dev/null 2>&1
+}
+
+recovery_mark_network_refresh() {
+    [ -f "$ROOT/mode" ] && [ "$(cat "$ROOT/mode" 2>/dev/null)" = transparent ] || return 0
+    [ -d "$rec_dir" ] && [ ! -L "$rec_dir" ] || return 0
+    printf '%s\n' "$rec_boot" > "$rec_dir/network-refresh.pending.tmp" 2>/dev/null &&
+        mv -f "$rec_dir/network-refresh.pending.tmp" "$rec_dir/network-refresh.pending" 2>/dev/null ||
+        rm -f "$rec_dir/network-refresh.pending.tmp" 2>/dev/null
+}
+
+recovery_flush_network_refresh() {
+    local marker="$rec_dir/network-refresh.pending" saved_boot=""
+    [ -e "$marker" ] || [ -L "$marker" ] || return 0
+    if [ -L "$marker" ] || [ ! -f "$marker" ]; then
+        rm -f "$marker" 2>/dev/null || :
+        return 0
+    fi
+    read -r saved_boot < "$marker" 2>/dev/null || saved_boot=""
+    if [ "$saved_boot" != "$rec_boot" ]; then
+        rm -f "$marker" 2>/dev/null || :
+        return 0
+    fi
+    if recovery_refresh_network; then
+        rm -f "$marker" 2>/dev/null || :
+        return 0
+    fi
+    recovery_log "network-refresh=failed mode=${rec_mode:-normal}" || :
+    return 1
 }
 
 # ---- High-Speed Rail (HSR) mode control (manual toggle, default OFF) ----
@@ -311,7 +340,16 @@ hsr_enable() {
     lte_mask=$(hsr_mask_without_nr "${prev_mask:-$HSR_DEFAULT_NR_MASK}")
     if ! hsr_set_nettypes_mask "$lte_mask"; then
         if [ "$created" = 1 ]; then
-            rm -f "$ROOT/hsr.enabled"
+            local cur_raw="" cur_mask=""
+            cur_raw=$(hsr_get_nettypes_raw 2>/dev/null || true)
+            cur_mask=$(hsr_names_to_mask "$cur_raw" 2>/dev/null || true)
+            if [ "$cur_mask" = "$prev_mask" ]; then
+                rm -f "$ROOT/hsr.enabled"
+            elif [ -n "$cur_mask" ] && hsr_set_nettypes_mask "$prev_mask"; then
+                cur_raw=$(hsr_get_nettypes_raw 2>/dev/null || true)
+                cur_mask=$(hsr_names_to_mask "$cur_raw" 2>/dev/null || true)
+                [ "$cur_mask" = "$prev_mask" ] && rm -f "$ROOT/hsr.enabled"
+            fi
         fi
         return 21
     fi
@@ -570,7 +608,11 @@ recovery_tick() (
         result=0
         recovery_probe || result=$?
         case "$result" in
-            0) recovery_log "healthy mode=$rec_mode $rec_probes" || :; exit 0;;
+            0)
+                recovery_flush_network_refresh || :
+                recovery_log "healthy mode=$rec_mode $rec_probes" || :
+                exit 0
+                ;;
             1) recovery_log "failed=$round mode=$rec_mode $rec_probes" || :;;
             *) recovery_log "probe-unavailable mode=$rec_mode $rec_probes" || :; exit 0;;
         esac
@@ -599,6 +641,10 @@ recovery_tick() (
         rec_now=$attempt_now
         [ "$a3" -eq 0 ] || [ "$((rec_now - a3))" -ge 3600 ] || exit 0
         [ ! -e "$rec_dir/pending" ] && recovery_allowed || exit 0
+        if [ "$(recovery_radio_state)" = out-of-service ]; then
+            recovery_log "skipped=no-radio-service mode=$rec_mode" || :
+            exit 0
+        fi
         a3=$a2 a2=$a1 a1=$rec_now
         recovery_save || exit 20 # Spend the budget even if the attempt fails or is interrupted.
         rec_probes=
@@ -606,9 +652,10 @@ recovery_tick() (
         result=0
         recovery_redial || result=$?
         if [ "$result" = 0 ]; then
+            recovery_mark_network_refresh
             recovery_post
             if [ "$rec_outcome" = post-healthy ]; then
-                recovery_refresh_network || recovery_log "network-refresh=failed mode=$rec_mode" || :
+                recovery_flush_network_refresh || :
             fi
         fi
         recovery_log "attempt=$rec_outcome mode=$rec_mode $rec_probes" || :

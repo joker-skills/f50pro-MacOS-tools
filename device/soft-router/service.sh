@@ -83,6 +83,17 @@ record() {
     sleep 1
     owned "$1" || exit 21
 }
+# Lock order: lifecycle.lock -> hsr.lock. Never acquire lifecycle.lock under hsr.lock.
+apply_hsr_tcp_locked() {
+    [ -f "$ROOT/recovery.sh" ] && [ ! -L "$ROOT/recovery.sh" ] || return 0
+    (
+        exec 8> "$ROOT/hsr.lock"
+        /data/adb/magisk/busybox flock 8 || exit 0
+        [ -f "$ROOT/hsr.enabled" ] && [ ! -L "$ROOT/hsr.enabled" ] || exit 0
+        . "$ROOT/recovery.sh"
+        hsr_apply_tcp || :
+    )
+}
 # UPDATE_FUNCTIONS
 if ! command -v updates_install >/dev/null 2>&1 && [ -f "$ROOT/updates.sh" ]; then
     . "$ROOT/updates.sh"
@@ -92,10 +103,7 @@ if [ "$action" = updates-restored-check ]; then action=check; fi
 if [ "$action" = boot ]; then
     [ -f boot-enabled ] || exit 0
     if owned mihomo && owned tailscaled; then
-        if [ -f hsr.enabled ] && [ ! -L hsr.enabled ] && [ -f "$ROOT/recovery.sh" ] && [ ! -L "$ROOT/recovery.sh" ]; then
-            . "$ROOT/recovery.sh"
-            hsr_apply_tcp || :
-        fi
+        apply_hsr_tcp_locked
         if [ -f updates.enabled ]; then schedule || exit 28; fi
         exit 0
     fi
@@ -133,10 +141,7 @@ start)
     (exec 9>&-; trap '' HUP; exec "$ROOT/tailscaled" --tun=userspace-networking --socket="$ROOT/tailscaled.sock" --state="$ROOT/tailscale.state") >tailscaled.log 2>&1 </dev/null &
     record tailscaled $!
     if [ "$(cat mode)" = transparent ]; then /system/bin/sh "$ROOT/network.sh" enable; fi
-    if [ -f hsr.enabled ] && [ ! -L hsr.enabled ] && [ -f "$ROOT/recovery.sh" ] && [ ! -L "$ROOT/recovery.sh" ]; then
-        . "$ROOT/recovery.sh"
-        hsr_apply_tcp || :
-    fi
+    apply_hsr_tcp_locked
     if [ -f updates.enabled ]; then
         resume_updates || { echo 'Update recovery failed; proxy services remain running' >&2; exit 28; }
     fi

@@ -467,6 +467,7 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     script = re.sub(r'stat -c %u:%a ([^ )]+)', r"stat -f '0:%Lp' \1", script)
                     script = script.replace("stat -c %Y cron", "stat -f %m cron")
                     script = script.replace("/data/adb/magisk/busybox flock -n 9", "fixture_lock")
+                    script = script.replace("/data/adb/magisk/busybox flock -n 8", "fixture_lock")
                     preamble = ("fixture_lock() { [ ! -e " + host.shlex.quote(str(root / "busy")) +
                                 " ]; }; export -f fixture_lock; ")
                     return subprocess.run(["bash", "-c", preamble + script], input=data, capture_output=True)
@@ -560,6 +561,13 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     with self.assertRaises(host.OperationError):
                         host.recovery_remove(args, device)
                     pending.unlink()
+                    hsr_marker = root / "hsr.enabled"
+                    hsr_marker.write_bytes(b"prev_nettypes=11000101001110000100\n")
+                    hsr_marker.chmod(0o600)
+                    with self.assertRaises(host.OperationError):
+                        host.recovery_remove(args, device)
+                    self.assertTrue((root / "recovery.enabled").exists())
+                    hsr_marker.unlink()
                     (root / "cron/root").write_bytes(b"later unrelated change")
                     with self.assertRaises(host.OperationError):
                         host.recovery_remove(args, device)
@@ -684,7 +692,12 @@ recovery_tick
 
     def test_post_healthy_refreshes_transparent_network_rules(self):
         (self.root / "mode").write_text("transparent\n")
-        (self.root / "network.sh").write_text('echo "net:$1" >> "$ROOT/net.log"\n')
+        (self.root / "network.sh").write_text(
+            'echo "net:$1" >> "$ROOT/net.log"\n'
+            'if [ "$1" = enable ] && [ -e "$ROOT/fail-net" ]; then exit 1; fi\n'
+        )
+        # 1) Initial refresh fails after post-healthy -> marker kept -> next healthy tick retries and clears.
+        (self.root / "fail-net").touch()
         self.run_shell(self.clock + """
 RECOVERY_SH=/bin/sh
 recovery_boot() { echo refresh-boot; }
@@ -693,8 +706,87 @@ recovery_capture() { :; }
 recovery_redial() { echo "redial" >> "$ROOT/redials"; }
 recovery_probe() { [ -f "$ROOT/redials" ]; }
 recovery_tick
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+rm -f "$ROOT/fail-net"
+at 1100
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
 """)
-        self.assertEqual((self.root / "net.log").read_text().splitlines(), ["net:prepare", "net:enable"])
+        self.assertEqual((self.root / "net.log").read_text().splitlines(), [
+            "net:prepare", "net:enable",
+            "net:prepare", "net:enable", "net:check",
+        ])
+        # 2) Delayed recovery (>60s: post-failed) still refreshes on the subsequent healthy tick.
+        (self.root / "net.log").unlink()
+        (self.root / "redials").unlink()
+        self.run_shell(self.clock + """
+RECOVERY_SH=/bin/sh
+at 4000
+recovery_boot() { echo refresh-boot2; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_redial() { echo "redial" >> "$ROOT/redials"; }
+recovery_probe() { return 1; }
+recovery_tick
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+at 4200
+recovery_probe() { return 0; }
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
+""")
+        self.assertEqual((self.root / "net.log").read_text().splitlines(),
+                         ["net:prepare", "net:enable", "net:check"])
+
+    def test_fast_retry_checks_tunnel_out_of_service_before_second_redial(self):
+        self.run_shell(self.clock + """
+recovery_boot() { echo retry-tunnel; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_probe() { return 1; }
+recovery_redial() { echo "redial" >> "$ROOT/redials"; }
+recovery_radio_state() {
+    if [ -f "$ROOT/redials" ]; then echo out-of-service; else echo in-service; fi
+}
+recovery_tick
+[ "$(wc -l < "$ROOT/redials" | tr -d ' ')" = 1 ]
+""")
+        log = (self.root / "recovery/events.log").read_text()
+        self.assertIn("attempt=post-failed mode=normal", log)
+        self.assertIn("skipped=no-radio-service mode=normal", log)
+
+    def test_hsr_enable_retains_saved_state_when_set_applied_before_failing(self):
+        sysctl = self.root / "sysctl"
+        sysctl.mkdir()
+        (sysctl / "tcp_available_congestion_control").write_text("reno bbr cubic\n")
+        (sysctl / "tcp_congestion_control").write_text("cubic\n")
+        (sysctl / "tcp_slow_start_after_idle").write_text("1\n")
+        self.run_shell(f"""
+export HSR_SYSCTL_ROOT={shlex.quote(str(sysctl))}
+echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes"
+hsr_get_nettypes_raw() {{ cat "$ROOT/nettypes"; }}
+hsr_set_nettypes_mask() {{
+    if [ -e "$ROOT/fail-after-apply" ]; then
+        if [ "$1" = 01000101001110000100 ]; then
+            echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA' > "$ROOT/nettypes"
+        fi
+        return 1
+    fi
+    case "$1" in
+        11000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes";;
+        *) return 1;;
+    esac
+}}
+touch "$ROOT/fail-after-apply"
+rc=0; hsr_enable || rc=$?
+[ "$rc" = 21 ]
+# Because the device mask changed and rollback also failed, hsr.enabled MUST be retained.
+[ -f "$ROOT/hsr.enabled" ]
+grep -q '^prev_nettypes=11000101001110000100$' "$ROOT/hsr.enabled"
+rm -f "$ROOT/fail-after-apply"
+hsr_disable >/dev/null
+[ ! -e "$ROOT/hsr.enabled" ]
+[ "$(cat "$ROOT/nettypes")" = 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' ]
+""")
 
     def test_hsr_enable_disable_idempotency_rollback_and_tcp_restore(self):
         sysctl = self.root / "sysctl"
