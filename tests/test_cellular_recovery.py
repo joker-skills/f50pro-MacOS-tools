@@ -591,6 +591,19 @@ class RecoveryDeploymentTest(unittest.TestCase):
                     self.assertEqual(host.recovery_install(args, device), 0)
                     self.assertEqual(backup.read_bytes(), original_backup)
 
+    def test_device_service_check_inlines_current_updates_helper(self):
+        captured = []
+        device = host.Device("fixture")
+        with patch.object(device, "shell", side_effect=lambda s, **kw: captured.append(s) or SimpleNamespace(returncode=0)):
+            device.service("check")
+            device.service("start")
+        self.assertEqual(len(captured), 2)
+        # check must inline current updates.sh (consistent with updates-check) so overlay
+        # upgrades from an older baseline updates.sh can still validate current runtime rules.
+        self.assertIn("updates_check()", captured[0])
+        self.assertNotIn("# UPDATE_FUNCTIONS", captured[0])
+        self.assertIn("# UPDATE_FUNCTIONS", captured[1])
+
 
 class HsrAdaptiveRecoveryTest(unittest.TestCase):
     def setUp(self):
