@@ -250,6 +250,15 @@ hsr_write_sysctl() {
     printf '%s\n' "$2" > "$path" 2>/dev/null || true
 }
 
+hsr_restore_sysctl() {
+    local path="${HSR_SYSCTL_ROOT:-/proc/sys/net/ipv4}/$1" actual=""
+    [ -e "$path" ] || return 0
+    [ -w "$path" ] || return 1
+    printf '%s\n' "$2" > "$path" 2>/dev/null || return 1
+    actual=$(cat "$path" 2>/dev/null || true)
+    [ "$actual" = "$2" ]
+}
+
 hsr_apply_tcp() {
     local avail
     avail=$(hsr_read_sysctl tcp_available_congestion_control)
@@ -375,8 +384,13 @@ hsr_disable() {
     restore_cc=${hsr_saved_cc:-cubic}
     restore_ssai=${hsr_saved_ssai:-1}
     hsr_set_nettypes_mask "$restore_mask" || return 21
-    case "$restore_cc" in ''|*[!A-Za-z0-9_-]*) ;; *) hsr_write_sysctl tcp_congestion_control "$restore_cc";; esac
-    case "$restore_ssai" in 0|1) hsr_write_sysctl tcp_slow_start_after_idle "$restore_ssai";; esac
+    case "$restore_cc" in
+        ''|*[!A-Za-z0-9_-]*) ;;
+        *) hsr_restore_sysctl tcp_congestion_control "$restore_cc" || return 21;;
+    esac
+    case "$restore_ssai" in
+        0|1) hsr_restore_sysctl tcp_slow_start_after_idle "$restore_ssai" || return 21;;
+    esac
     rm -f "$ROOT/hsr.enabled" || return 20
     hsr_status
 }
@@ -585,7 +599,9 @@ recovery_tick() (
     rec_boot=$(recovery_boot) && rec_now=$(recovery_now) && recovery_uint "$rec_now" || exit 20
     [ -n "$rec_boot" ] || exit 20
     if [ -e "$rec_dir/pending" ]; then
-        if recovery_rescue; then recovery_log 'pending=rescued' || :
+        if recovery_rescue; then
+            recovery_mark_network_refresh
+            recovery_log 'pending=rescued' || :
         elif [ "$?" = 1 ]; then recovery_log 'pending=waiting' || :; fi
         exit 0
     fi
@@ -647,12 +663,12 @@ recovery_tick() (
         fi
         a3=$a2 a2=$a1 a1=$rec_now
         recovery_save || exit 20 # Spend the budget even if the attempt fails or is interrupted.
+        recovery_mark_network_refresh
         rec_probes=
         rec_outcome=redial-failed
         result=0
         recovery_redial || result=$?
         if [ "$result" = 0 ]; then
-            recovery_mark_network_refresh
             recovery_post
             if [ "$rec_outcome" = post-healthy ]; then
                 recovery_flush_network_refresh || :

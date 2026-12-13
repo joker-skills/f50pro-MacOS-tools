@@ -788,6 +788,67 @@ hsr_disable >/dev/null
 [ "$(cat "$ROOT/nettypes")" = 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' ]
 """)
 
+    def test_rescue_after_failed_redial_marks_network_refresh_for_next_healthy_tick(self):
+        (self.root / "mode").write_text("transparent\n")
+        (self.root / "network.sh").write_text('echo "net:$1" >> "$ROOT/net.log"\n')
+        self.run_shell(self.clock + """
+RECOVERY_SH=/bin/sh
+recovery_boot() { echo rescue-net; }
+recovery_allowed() { return 0; }
+recovery_capture() { :; }
+recovery_probe() { [ -e "$ROOT/recovered" ]; }
+recovery_redial() {
+    # Simulate disable succeeded, enable failed leaving pending marker.
+    printf '%s %s\n' "$rec_boot" "$rec_now" > "$rec_dir/pending"
+    return 1
+}
+recovery_tick
+[ -f "$ROOT/recovery/pending" ]
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+# Next tick rescues pending, retains refresh marker.
+at 1100
+recovery_rescue() { rm -f "$rec_dir/pending"; return 0; }
+recovery_tick
+[ ! -e "$ROOT/recovery/pending" ]
+[ -f "$ROOT/recovery/network-refresh.pending" ]
+# Subsequent healthy tick refreshes transparent rules and clears marker.
+at 1160
+touch "$ROOT/recovered"
+recovery_tick
+[ ! -e "$ROOT/recovery/network-refresh.pending" ]
+""")
+        self.assertEqual((self.root / "net.log").read_text().splitlines(),
+                         ["net:prepare", "net:enable", "net:check"])
+
+    def test_hsr_disable_retains_state_when_tcp_sysctl_restore_fails(self):
+        sysctl = self.root / "sysctl"
+        sysctl.mkdir()
+        (sysctl / "tcp_available_congestion_control").write_text("reno bbr cubic\n")
+        (sysctl / "tcp_congestion_control").write_text("cubic\n")
+        (sysctl / "tcp_slow_start_after_idle").write_text("1\n")
+        self.run_shell(f"""
+export HSR_SYSCTL_ROOT={shlex.quote(str(sysctl))}
+echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes"
+hsr_get_nettypes_raw() {{ cat "$ROOT/nettypes"; }}
+hsr_set_nettypes_mask() {{
+    case "$1" in
+        01000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA' > "$ROOT/nettypes";;
+        11000101001110000100) echo 'UMTS|HSDPA|HSUPA|HSPA|LTE|HSPA+|LTE_CA|NR' > "$ROOT/nettypes";;
+        *) return 1;;
+    esac
+}}
+hsr_enable >/dev/null
+chmod 444 "$HSR_SYSCTL_ROOT/tcp_congestion_control"
+rc=0; hsr_disable >/dev/null || rc=$?
+[ "$rc" = 21 ]
+[ -f "$ROOT/hsr.enabled" ]
+chmod 644 "$HSR_SYSCTL_ROOT/tcp_congestion_control"
+hsr_disable >/dev/null
+[ ! -e "$ROOT/hsr.enabled" ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_congestion_control")" = cubic ]
+[ "$(cat "$HSR_SYSCTL_ROOT/tcp_slow_start_after_idle")" = 1 ]
+""")
+
     def test_hsr_enable_disable_idempotency_rollback_and_tcp_restore(self):
         sysctl = self.root / "sysctl"
         sysctl.mkdir()
