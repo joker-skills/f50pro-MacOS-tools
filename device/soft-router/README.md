@@ -166,6 +166,12 @@ Baidu、QQ、JD 均用绑定蜂窝接口的直连 HTTPS HEAD；收到 HTTP 响�
 错误状态也算。三个探针都失败后等 15 秒，再检查移动数据、飞行模式和蜂窝上联并复测。
 两轮都失败才采集诊断，再关闭、重新打开移动数据。本地探针不可用时不据此重拨。
 
+高铁模式与自适应重拨：
+- 恢复检测按当前场景自动选择重拨窗口：普通静止模式保持 `2 轮 × 15 秒`、探针超时 `5s/8s`、冷却 `10 分钟`；高铁模式（手动开启 `hsr.enabled`，或检测到展锐基带硬件信号 `high_rail_state0=1` / 近 5 分钟内基站 `PCI@ARFCN` 切换 ≥3 次）自动切换为 `3 轮 × 30 秒`、探针超时 `7s/10s`、冷却 `20 分钟`，静止后自动回退普通窗口。
+- 重拨前核对 `gsm.network.type`；若首卡处于 `Unknown`（隧道无服务），记录 `skipped=no-radio-service` 并跳过破坏性重拨，交由基带出隧道后自主恢复。
+- 重拨探测恢复（`post-healthy`）且处于 `transparent` 模式时，自动执行 `network.sh prepare && network.sh enable` 刷新 `F50SR_TP` 放行链，避免旧蜂窝 IPv4 / IPv6 前缀滞留。
+- `service.sh hsr-status | hsr-on | hsr-off` 提供手动高铁模式开关（默认关闭，状态存于 `$ROOT/hsr.enabled`）：开启时保存原 `allowed-network-types` 与 TCP sysctl，经官方 `cmd phone set-allowed-network-types-for-users` 关闭 5G NR（保留 4G LTE/UMTS）并开启 `bbr` 与 `tcp_slow_start_after_idle=0`；关闭时按保存值精确还原。`hsr-status` 只读不占生命周期锁；`hsr-on`/`hsr-off` 使用独立 `hsr.lock`。
+
 每次重拨后最多用 60 秒确认恢复，检查、探针和等待共用这个时限。首拨失败时，本轮最多
 立即再试一次；快重试只跳过 10 分钟的尝试间隔，每小时仍最多三次。后续轮次从最后一次
 尝试起等满 10 分钟。每次关闭数据前都先持久化计数，再确认数据已开启、飞行模式已关闭，
