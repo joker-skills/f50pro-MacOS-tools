@@ -484,29 +484,35 @@ def run_once(
 
     within_window = prev_ts is not None and 0.0 <= (now_ts - prev_ts) <= streak_window
 
-    if prev_failures > 0 and prev_iface == nic.name and prev_ipkts is not None and within_window:
-        if ipkts == prev_ipkts and rx_frozen_during_probe:
+    if not rx_frozen_during_probe:
+        streak = 0
+        reason = 'rx_active' if counters_after.ipkts > counters_before.ipkts else 'counter_reset'
+    elif prev_failures > 0 and prev_iface == nic.name and prev_ipkts is not None and within_window:
+        if ipkts == prev_ipkts:
             streak = prev_failures + 1
             reason = 'rx_frozen'
-        elif ipkts > prev_ipkts or not rx_frozen_during_probe:
+        elif ipkts > prev_ipkts:
             streak = 1
             reason = 'rx_active'
         else:
             streak = 1
             reason = 'counter_reset'
     else:
-        streak = 1 if rx_frozen_during_probe else 0
-        reason = 'first_failure' if rx_frozen_during_probe else 'rx_active'
+        streak = 1
+        reason = 'first_failure'
 
     oerrs_delta = (oerrs - prev_oerrs) if (prev_oerrs is not None and prev_iface == nic.name) else (
         counters_after.oerrs - counters_before.oerrs
     )
 
-    state['consecutive_failures'] = streak
-    state['last_iface'] = nic.name
-    state['last_ipkts'] = ipkts
-    state['last_oerrs'] = oerrs
-    state['last_failure_ts'] = now_ts if streak > 0 else None
+    if streak == 0:
+        _clear_streak(state)
+    else:
+        state['consecutive_failures'] = streak
+        state['last_iface'] = nic.name
+        state['last_ipkts'] = ipkts
+        state['last_oerrs'] = oerrs
+        state['last_failure_ts'] = now_ts
 
     if streak < threshold:
         if not dry_run:

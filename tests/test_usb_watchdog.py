@@ -1,3 +1,4 @@
+import ctypes
 import importlib.machinery
 import importlib.util
 import io
@@ -11,6 +12,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from typing import Dict, List, Optional
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / 'bin' / 'f50-usb-watchdog.py'
@@ -194,6 +196,64 @@ class WatchdogLogicTest(unittest.TestCase):
         self.assertEqual(r2['streak'], 1)
         self.assertEqual(self.reset_calls, [])
 
+    def test_rx_progress_during_probe_resets_streak_to_zero(self):
+        deps = self._deps()
+        self.counters_seq = [
+            wd.IfaceCounters(ipkts=100, oerrs=0),
+            wd.IfaceCounters(ipkts=100, oerrs=1),
+            wd.IfaceCounters(ipkts=100, oerrs=1),
+            wd.IfaceCounters(ipkts=105, oerrs=2),
+            wd.IfaceCounters(ipkts=105, oerrs=2),
+            wd.IfaceCounters(ipkts=105, oerrs=3),
+        ]
+        self.probe_seq = [False, False, False]
+
+        with redirect_stdout(io.StringIO()):
+            r1 = wd.run_once(self.state_path, deps)
+            self.clock.t += 20.0
+            r2 = wd.run_once(self.state_path, deps)
+            self.clock.t += 20.0
+            r3 = wd.run_once(self.state_path, deps)
+
+        self.assertEqual(r1['action'], 'pending')
+        self.assertEqual(r1['streak'], 1)
+        self.assertEqual(r2['action'], 'pending')
+        self.assertEqual(r2['reason'], 'rx_active')
+        self.assertEqual(r2['streak'], 0)
+        self.assertEqual(r3['action'], 'pending')
+        self.assertEqual(r3['reason'], 'first_failure')
+        self.assertEqual(r3['streak'], 1)
+        self.assertEqual(self.reset_calls, [])
+
+    def test_threshold_one_with_prior_streak_does_not_reset_when_rx_advances_during_probe(self):
+        deps = self._deps()
+        self.counters_seq = [
+            wd.IfaceCounters(ipkts=100, oerrs=1),
+            wd.IfaceCounters(ipkts=103, oerrs=2),
+        ]
+        self.probe_seq = [False]
+
+        state = wd.default_state()
+        state['consecutive_failures'] = 1
+        state['last_iface'] = 'en13'
+        state['last_ipkts'] = 100
+        state['last_oerrs'] = 1
+        state['last_failure_ts'] = self.clock.now() - 20.0
+        wd.save_state(self.state_path, state)
+
+        with redirect_stdout(io.StringIO()):
+            res = wd.run_once(self.state_path, deps, threshold=1)
+
+        self.assertEqual(res['action'], 'pending')
+        self.assertEqual(res['reason'], 'rx_active')
+        self.assertEqual(res['streak'], 0)
+        self.assertEqual(self.reset_calls, [])
+        saved = wd.load_state(self.state_path)
+        self.assertEqual(saved['consecutive_failures'], 0)
+        self.assertIsNone(saved['last_iface'])
+        self.assertIsNone(saved['last_ipkts'])
+        self.assertIsNone(saved['last_failure_ts'])
+
     def test_stale_failure_across_sleep_does_not_trigger_reset(self):
         deps = self._deps()
         self.counters_seq = [wd.IfaceCounters(ipkts=500, oerrs=1)]
@@ -329,6 +389,108 @@ class WatchdogLogicTest(unittest.TestCase):
             rc_ok = wd.main(['--reset-now', '--state-dir', str(self.state_dir)], deps=deps)
         self.assertEqual(rc_ok, 0)
         self.assertEqual(len(self.reset_calls), 1)
+
+
+class FakeLibUsb:
+    def __init__(self, init_rc: int = 0, handle: int = 0x1234, reset_rc: int = 0):
+        self.init_rc = init_rc
+        self.handle = handle
+        self.reset_rc = reset_rc
+        self.ctx_value = 0x5678
+        self.open_args: List[tuple] = []
+        self.reset_handles: List[int] = []
+        self.closed_handles: List[int] = []
+        self.exited_ctxs: List[int] = []
+
+    def libusb_init(self, ctx_ptr) -> int:
+        if self.init_rc == 0:
+            ctx_ptr._obj.value = self.ctx_value
+        return self.init_rc
+
+    def libusb_open_device_with_vid_pid(self, ctx: ctypes.c_void_p, vid: int, pid: int) -> int:
+        self.open_args.append((ctx.value, vid, pid))
+        return self.handle
+
+    def libusb_reset_device(self, handle: int) -> int:
+        self.reset_handles.append(handle)
+        return self.reset_rc
+
+    def libusb_strerror(self, rc: int) -> bytes:
+        messages = {
+            0: b'Success',
+            -1: b'Input/Output Error',
+            -5: b'Entity not found',
+        }
+        return messages.get(rc, b'Unknown error')
+
+    def libusb_close(self, handle: int) -> None:
+        self.closed_handles.append(handle)
+
+    def libusb_exit(self, ctx: ctypes.c_void_p) -> None:
+        self.exited_ctxs.append(ctx.value)
+
+
+class ResetUsbDeviceTest(unittest.TestCase):
+    def test_load_libusb_failure(self):
+        with mock.patch.object(wd, '_load_libusb', side_effect=RuntimeError('missing dylib')):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertFalse(res.ok)
+        self.assertIsNone(res.code)
+        self.assertIn('missing dylib', res.detail)
+
+    def test_libusb_init_failure_does_not_close_or_exit(self):
+        fake = FakeLibUsb(init_rc=-1)
+        with mock.patch.object(wd, '_load_libusb', return_value=fake):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, -1)
+        self.assertFalse(res.re_enumerated)
+        self.assertEqual(fake.open_args, [])
+        self.assertEqual(fake.closed_handles, [])
+        self.assertEqual(fake.exited_ctxs, [])
+
+    def test_open_returns_null_exits_ctx_without_closing_handle(self):
+        fake = FakeLibUsb(init_rc=0, handle=0)
+        with mock.patch.object(wd, '_load_libusb', return_value=fake):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertFalse(res.ok)
+        self.assertIsNone(res.code)
+        self.assertEqual(fake.open_args, [(fake.ctx_value, 0x19D2, 0x1354)])
+        self.assertEqual(fake.reset_handles, [])
+        self.assertEqual(fake.closed_handles, [])
+        self.assertEqual(fake.exited_ctxs, [fake.ctx_value])
+
+    def test_reset_success_closes_handle_and_exits_ctx(self):
+        fake = FakeLibUsb(init_rc=0, handle=0xABCD, reset_rc=0)
+        with mock.patch.object(wd, '_load_libusb', return_value=fake):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.code, 0)
+        self.assertFalse(res.re_enumerated)
+        self.assertEqual(fake.reset_handles, [0xABCD])
+        self.assertEqual(fake.closed_handles, [0xABCD])
+        self.assertEqual(fake.exited_ctxs, [fake.ctx_value])
+
+    def test_reset_not_found_marks_re_enumerated_and_releases_resources(self):
+        fake = FakeLibUsb(init_rc=0, handle=0xABCD, reset_rc=-5)
+        with mock.patch.object(wd, '_load_libusb', return_value=fake):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.code, -5)
+        self.assertTrue(res.re_enumerated)
+        self.assertIn('re-enumerated', res.detail)
+        self.assertEqual(fake.closed_handles, [0xABCD])
+        self.assertEqual(fake.exited_ctxs, [fake.ctx_value])
+
+    def test_reset_error_returns_failure_and_releases_resources(self):
+        fake = FakeLibUsb(init_rc=0, handle=0xABCD, reset_rc=-1)
+        with mock.patch.object(wd, '_load_libusb', return_value=fake):
+            res = wd.reset_usb_device(0x19D2, 0x1354)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.code, -1)
+        self.assertFalse(res.re_enumerated)
+        self.assertEqual(fake.closed_handles, [0xABCD])
+        self.assertEqual(fake.exited_ctxs, [fake.ctx_value])
 
 
 class PackagingContractTest(unittest.TestCase):
